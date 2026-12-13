@@ -549,7 +549,11 @@ class EpochDB(EngineEpochDB):
                 cold_search_mode=cold_search_mode,
                 query_text=text,
             )
-            return [Memory(atom) for atom in atoms]
+            return [
+                Memory(atom, score=float(getattr(atom, "score", 0.0)))
+                for atom in atoms
+                if atom.id not in self.deleted_atom_ids
+            ]
 
     def adaptive_query(self, query: str, k: int = 5, context_window: int = 0) -> List[Memory]:
         """Intelligently route and execute the query using the AdaptiveRouter."""
