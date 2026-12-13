@@ -6,6 +6,14 @@
 
 All notable changes to EpochDB will be documented in this file.
 
+## [1.15.1] - 2026-12-13
+### Added
+- **Native GLiNER extraction support**: `HuggingFaceFactExtractor` now natively detects and loads `gliner_uni_encoder_span` checkpoints (such as `jersobh/epochdb-extractor`) via `gliner.GLiNER`, with in-process shared model caching (`_SHARED_HF_MODELS`) and on-disk caching.
+- Added `gliner>=0.2.0` to `[project.optional-dependencies] extraction`.
+
+### Fixed
+- **Extraction fallback**: `FactExtractor` caches backend load failures per session so failed remote/optional extractors fall back to `LocalFactExtractor` once instead of re-querying Hugging Face on every turn.
+
 ## [1.15.0] - 2026-12-13
 ### Added
 - **Scalable hub-aware multi-hop beam search**: `RetrievalManager.search` tracks visited atoms/entities across hops, skips mega-hubs (`degree > 250` unless explicitly queried), bounds per-entity fetches via `KGManager.get_associations_batch_limited()`, coalesces cold-tier batch loads per hop, and propagates hop-decayed IDF path scores.

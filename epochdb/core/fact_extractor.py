@@ -20,7 +20,8 @@ import ast
 import logging
 import os
 import re
-from typing import Any, List, Optional, Tuple
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from pydantic import BaseModel, Field
@@ -425,13 +426,17 @@ def _parse_jsonish_triples(text: str) -> List[Tuple[str, str, str]]:
     return _normalize_triples(out)
 
 
+_SHARED_HF_MODELS: Dict[str, Tuple[Any, Any, bool, bool]] = {}
+_SHARED_HF_LOCK = threading.Lock()
+
+
 class HuggingFaceFactExtractor:
     """
-    Local Hugging Face seq2seq extractor (REBEL-family or prompt-based T5/BART).
+    Local Hugging Face extractor supporting GLiNER span models (e.g.
+    ``jersobh/epochdb-extractor``), seq2seq (REBEL / T5 / BART), and CausalLM.
 
-    Lazy-loads ``transformers`` + torch weights on first ``extract`` call,
-    with optional on-disk cache under ``~/.cache/epochdb_models`` (same pattern
-    as SentenceTransformer embeddings).
+    Lazy-loads weights on first ``extract`` call, with an in-process shared
+    cache and optional on-disk cache under ``~/.cache/epochdb_models``.
     """
 
     def __init__(
@@ -448,6 +453,8 @@ class HuggingFaceFactExtractor:
         self._tokenizer = None
         self._model = None
         self._is_rebel = "rebel" in self.model_id.lower()
+        self._is_gliner = False
+        self._is_causal = False
 
     def _cache_dir(self) -> Optional[str]:
         safe = self.model_id.replace("/", "_")
@@ -458,41 +465,119 @@ class HuggingFaceFactExtractor:
     def _load(self):
         if self._model is not None:
             return
-        try:
-            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-        except ImportError:
-            raise ImportError(
-                "transformers is required for Hugging Face triple extraction. "
-                "Install it with: pip install epochdb[extraction]"
-            )
 
         cache_dir = self._cache_dir()
         load_id = cache_dir if cache_dir and os.path.isdir(cache_dir) and os.listdir(cache_dir) else self.model_id
-        logger.info(f"Loading HuggingFace extraction model: {load_id}")
-        self._tokenizer = AutoTokenizer.from_pretrained(load_id)
-        try:
-            self._model = AutoModelForSeq2SeqLM.from_pretrained(load_id)
-            self._is_causal = False
-        except (ValueError, KeyError):
-            import torch
-            from transformers import AutoModelForCausalLM
-            self._model = AutoModelForCausalLM.from_pretrained(
-                load_id,
-                dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
-            )
-            self._is_causal = True
-        self._model.eval()
 
-        # Persist a local copy for faster subsequent startups (best-effort)
-        if cache_dir and load_id == self.model_id:
+        with _SHARED_HF_LOCK:
+            cached = _SHARED_HF_MODELS.get(load_id)
+            if cached is not None:
+                self._model, self._tokenizer, self._is_gliner, self._is_causal = cached
+                return
+
+            logger.info(f"Loading HuggingFace extraction model: {load_id}")
+
+            # 1. Detect GLiNER zero-shot entity span models (e.g. jersobh/epochdb-extractor)
+            is_gliner = "gliner" in load_id.lower() or "epochdb-extractor" in load_id.lower()
+            if not is_gliner:
+                try:
+                    from transformers import AutoConfig
+                    cfg = AutoConfig.from_pretrained(load_id)
+                    if getattr(cfg, "model_type", "") == "gliner_uni_encoder_span":
+                        is_gliner = True
+                except Exception as e:
+                    if "gliner" in str(e).lower():
+                        is_gliner = True
+
+            if is_gliner:
+                try:
+                    from gliner import GLiNER
+                except ImportError:
+                    raise ImportError(
+                        f"gliner is required for GLiNER extraction model '{self.model_id}'. "
+                        "Install it with: pip install gliner"
+                    )
+                self._model = GLiNER.from_pretrained(load_id)
+                self._tokenizer = None
+                self._is_gliner = True
+                self._is_causal = False
+                if cache_dir and load_id == self.model_id:
+                    try:
+                        os.makedirs(cache_dir, exist_ok=True)
+                        self._model.save_pretrained(cache_dir)
+                    except Exception as e:
+                        logger.warning(f"Could not cache GLiNER extraction model to {cache_dir}: {e}")
+                _SHARED_HF_MODELS[load_id] = (self._model, None, True, False)
+                return
+
+            # 2. Otherwise load via Transformers (Seq2Seq or CausalLM)
             try:
-                os.makedirs(cache_dir, exist_ok=True)
-                self._tokenizer.save_pretrained(cache_dir)
-                self._model.save_pretrained(cache_dir)
-            except Exception as e:
-                logger.warning(f"Could not cache HF extraction model to {cache_dir}: {e}")
+                from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+            except ImportError:
+                raise ImportError(
+                    "transformers is required for Hugging Face triple extraction. "
+                    "Install it with: pip install epochdb[extraction]"
+                )
+
+            self._tokenizer = AutoTokenizer.from_pretrained(load_id)
+            try:
+                self._model = AutoModelForSeq2SeqLM.from_pretrained(load_id)
+                self._is_causal = False
+            except (ValueError, KeyError):
+                import torch
+                from transformers import AutoModelForCausalLM
+                self._model = AutoModelForCausalLM.from_pretrained(
+                    load_id,
+                    dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+                )
+                self._is_causal = True
+            self._model.eval()
+
+            # Persist a local copy for faster subsequent startups (best-effort)
+            if cache_dir and load_id == self.model_id:
+                try:
+                    os.makedirs(cache_dir, exist_ok=True)
+                    self._tokenizer.save_pretrained(cache_dir)
+                    self._model.save_pretrained(cache_dir)
+                except Exception as e:
+                    logger.warning(f"Could not cache HF extraction model to {cache_dir}: {e}")
+
+            _SHARED_HF_MODELS[load_id] = (self._model, self._tokenizer, False, self._is_causal)
 
     def extract(self, text: str) -> List[Tuple[str, str, str]]:
+        self._load()
+
+        if self._is_gliner:
+            raw_labels = os.getenv(
+                "EPOCHDB_EXTRACTION_LABELS",
+                "person, organization, company, location, product, concept, event, role, technology, topic",
+            )
+            labels = [lbl.strip() for lbl in raw_labels.split(",") if lbl.strip()]
+            threshold = float(os.getenv("EPOCHDB_EXTRACTION_THRESHOLD", "0.4"))
+            ents = self._model.predict_entities(text, labels=labels, threshold=threshold)
+            triples: List[Tuple[str, str, str]] = []
+            cleaned_entities: List[str] = []
+            seen_entities = set()
+            for e in ents:
+                ent_text = (e.get("text") or "").strip()
+                ent_label = (e.get("label") or "").strip()
+                if not ent_text:
+                    continue
+                if ent_label:
+                    triples.append((ent_text, "is_a", ent_label))
+                key = ent_text.lower()
+                if key not in seen_entities:
+                    seen_entities.add(key)
+                    cleaned_entities.append(ent_text)
+            if len(cleaned_entities) >= 2:
+                for i in range(len(cleaned_entities) - 1):
+                    triples.append((cleaned_entities[i], "associated_with", cleaned_entities[i + 1]))
+                if len(cleaned_entities) > 2:
+                    triples.append((cleaned_entities[0], "associated_with", cleaned_entities[-1]))
+            elif len(cleaned_entities) == 1 and not triples:
+                triples.append((cleaned_entities[0], "mentions", cleaned_entities[0]))
+            return _normalize_triples(triples)
+
         try:
             import torch
         except ImportError:
@@ -501,7 +586,6 @@ class HuggingFaceFactExtractor:
                 "Install it with: pip install epochdb[extraction]"
             )
 
-        self._load()
         assert self._tokenizer is not None and self._model is not None
 
         if self._is_rebel:
@@ -576,6 +660,7 @@ class FactExtractor:
         self.model_cache_path = model_cache_path or getattr(engine, "_model_cache_path", None)
         self._backend_name, self._resolved_id = resolve_extraction_backend(model_id)
         self._impl = None
+        self._failed_once = False
         self._local_extractor = LocalFactExtractor(engine)
 
     @property
@@ -603,12 +688,14 @@ class FactExtractor:
         return self._impl
 
     def extract(self, text: str) -> List[Tuple[str, str, str]]:
-        if self._backend_name == "local":
+        if self._backend_name == "local" or self._failed_once:
             return self._local_extractor.extract(text)
         try:
             return self._get_impl().extract(text)
         except Exception as e:
-            logger.warning(f"Falling back to LocalFactExtractor due to error ({self._backend_name}): {e}")
+            logger.warning(f"Falling back to LocalFactExtractor for this session ({self._backend_name}): {e}")
+            self._failed_once = True
+            self._impl = self._local_extractor
             return self._local_extractor.extract(text)
 
     def extract_local(self, text: str) -> List[Tuple[str, str, str]]:
