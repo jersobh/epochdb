@@ -23,7 +23,32 @@ import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, Field
+try:
+    from pydantic import BaseModel, Field
+
+    class RelationshipTriple(BaseModel):
+        subject: str = Field(description="The subject entity of the relation (noun or concept)")
+        predicate: str = Field(
+            description="The relationship or action connecting subject and object (verb or prepositional phrase)"
+        )
+        object: str = Field(description="The object entity or property (noun, value, or concept)")
+
+    class ExtractedFacts(BaseModel):
+        triples: List[RelationshipTriple] = Field(
+            description="List of relationship triples extracted from the text"
+        )
+except ImportError:
+    from dataclasses import dataclass, field
+
+    @dataclass
+    class RelationshipTriple:  # type: ignore[no-redef]
+        subject: str
+        predicate: str
+        object: str
+
+    @dataclass
+    class ExtractedFacts:  # type: ignore[no-redef]
+        triples: List[RelationshipTriple] = field(default_factory=list)
 
 logger = logging.getLogger(__name__)
 
@@ -31,20 +56,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_HF_EXTRACTION_MODEL = "Babelscape/rebel-large"
 # Ultralight prompt-based fallback when users ask for "small" / "mini"
 DEFAULT_HF_LIGHT_MODEL = "google/flan-t5-small"
-
-
-class RelationshipTriple(BaseModel):
-    subject: str = Field(description="The subject entity of the relation (noun or concept)")
-    predicate: str = Field(
-        description="The relationship or action connecting subject and object (verb or prepositional phrase)"
-    )
-    object: str = Field(description="The object entity or property (noun, value, or concept)")
-
-
-class ExtractedFacts(BaseModel):
-    triples: List[RelationshipTriple] = Field(
-        description="List of relationship triples extracted from the text"
-    )
 
 
 def _normalize_triples(raw: Any) -> List[Tuple[str, str, str]]:
@@ -212,6 +223,28 @@ class OpenAIFactExtractor:
 class LocalFactExtractor:
     """Heuristic co-occurrence extractor — always available, no ML deps."""
 
+    _STOP_ENTITIES = frozenset(
+        {
+            "the", "a", "an", "and", "or", "but", "user", "agent", "assistant",
+            "i", "you", "he", "she", "they", "we", "it", "this", "that", "these", "those",
+            "my", "your", "his", "her", "their", "our", "its", "me", "him", "them", "us",
+            "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+            "yes", "no", "not", "yeah", "yep", "nope", "sure", "well", "okay", "ok",
+            "hey", "hi", "hello", "oh", "wow", "haha", "lol", "thanks", "thank", "please",
+            "sorry", "great", "good", "nice", "cool", "awesome", "true", "right", "glad",
+            "just", "really", "very", "also", "actually", "maybe", "probably", "definitely",
+            "here", "there", "now", "then", "still", "always", "never", "sometimes", "often",
+            "if", "in", "on", "at", "to", "for", "of", "by", "with", "from", "about", "into",
+            "is", "are", "was", "were", "be", "been", "being", "am",
+            "have", "has", "had", "do", "does", "did", "can", "could", "would", "should", "will",
+            "let", "lets", "make", "like", "love", "think", "know", "want", "need", "feel",
+            "sounds", "looks", "seems", "hope", "wish", "since", "while", "after", "before",
+            "because", "although", "though", "however", "meanwhile", "anyway", "besides",
+            "some", "any", "many", "most", "more", "all", "both", "each", "every", "other",
+            "one", "two", "three", "first", "second", "last", "next", "new", "old",
+        }
+    )
+
     def __init__(self, engine=None):
         self.engine = engine
 
@@ -225,14 +258,41 @@ class LocalFactExtractor:
 
         # Always harvest surface forms so new entities enter the KG even when
         # extract_entities only returns already-indexed GEI matches.
-        words = [w.strip(".,!?;:()\"'") for w in text.split() if w.strip()]
-        nouns = [w for w in words if w and w[0].isupper() and len(w) > 1]
-        if not nouns and not raw_entities:
-            nouns = [w for w in words if len(w) > 3][:3]
+        raw_words = [w for w in text.split() if w.strip()]
+        nouns: List[str] = []
+        # Extract contiguous capitalized proper noun phrases (e.g. "New York", "Dr. Chen")
+        phrase: List[str] = []
+        for raw_w in raw_words:
+            clean_w = raw_w.strip(".,!?;:()\"'")
+            if clean_w and clean_w[0].isupper() and len(clean_w) > 1 and clean_w.lower() not in self._STOP_ENTITIES:
+                phrase.append(clean_w)
+                # Flush on sentence-ending punctuation
+                if raw_w[-1] in ".!?;:,)":
+                    if len(phrase) >= 2:
+                        nouns.append(" ".join(phrase))
+                    nouns.extend(phrase)
+                    phrase = []
+            else:
+                if phrase:
+                    if len(phrase) >= 2:
+                        nouns.append(" ".join(phrase))
+                    nouns.extend(phrase)
+                    phrase = []
+        if phrase:
+            if len(phrase) >= 2:
+                nouns.append(" ".join(phrase))
+            nouns.extend(phrase)
+
         # Speaker labels like "Caroline:" / "user:" in conversational corpora.
-        for w in words[:2]:
+        for w in raw_words[:2]:
             if w.endswith(":") and len(w) > 2:
-                nouns.append(w[:-1])
+                speaker = w[:-1].strip(".,!?;:()\"'")
+                if speaker and speaker.lower() not in self._STOP_ENTITIES:
+                    nouns.append(speaker)
+
+        if not nouns and not raw_entities:
+            words = [w.strip(".,!?;:()\"'") for w in raw_words]
+            nouns = [w for w in words if len(w) > 3 and w.lower() not in self._STOP_ENTITIES][:3]
 
         for n in nouns:
             if n and n not in raw_entities:
@@ -243,18 +303,19 @@ class LocalFactExtractor:
         predicates = set()
         if self.engine is not None:
             predicates = {str(p) for p in getattr(self.engine, "predicates", set()) or set()}
-        blacklist = {
-            "the", "a", "an", "and", "or", "but", "user", "agent", "assistant",
-            "i", "you", "he", "she", "they", "we", "it", "this", "that",
-        }
+        pred_lower = {p.lower() for p in predicates}
         for e in raw_entities:
-            if e in predicates or e.lower().replace(" ", "_") in {p.lower() for p in predicates}:
+            e_l = e.lower()
+            if e in predicates or e_l.replace(" ", "_") in pred_lower:
                 continue
-            if e.lower() in blacklist:
+            if e_l in self._STOP_ENTITIES:
                 continue
             if e not in seen:
                 seen.add(e)
                 entities.append(e)
+
+        # Cap entities per turn so a huge turn doesn't create a giant clique
+        entities = entities[:12]
 
         res: List[Tuple[str, str, str]] = []
         if len(entities) >= 2:

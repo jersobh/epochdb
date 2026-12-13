@@ -1,11 +1,14 @@
 import sqlite3
 import os
+import re
 import logging
 import time
 import threading
-from typing import List, Tuple, Dict, Optional
+from collections import defaultdict
+from typing import List, Tuple, Dict, Optional, Set
 
 logger = logging.getLogger(__name__)
+_ENT_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 class KGManager:
     """
@@ -17,7 +20,51 @@ class KGManager:
         self.db_path = db_path
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._lock = threading.Lock()
+        # In-memory entity index for O(1) candidate lookup (avoids SQLite LIKE table scans)
+        self._entity_cache_ready = False
+        self._entity_cache_version: Optional[int] = None
+        self._all_entities: Set[str] = set()
+        self._entity_lower_map: Dict[str, str] = {}
+        self._entity_token_index: Dict[str, Set[str]] = defaultdict(set)
+        self._paren_entities: Set[str] = set()
         self._setup_db()
+
+    def _index_entity_in_mem(self, entity: str) -> None:
+        if not entity or entity.startswith("CLAIM:") or entity in self._all_entities:
+            return
+        self._all_entities.add(entity)
+        ent_l = entity.lower()
+        self._entity_lower_map[entity] = ent_l
+        if "(" in ent_l and ")" in ent_l:
+            self._paren_entities.add(entity)
+        for tok in _ENT_TOKEN_RE.findall(ent_l):
+            if len(tok) >= 2:
+                self._entity_token_index[tok].add(entity)
+
+    def _invalidate_entity_cache(self) -> None:
+        self._entity_cache_ready = False
+        self._entity_cache_version = None
+        self._all_entities.clear()
+        self._entity_lower_map.clear()
+        self._entity_token_index.clear()
+        self._paren_entities.clear()
+
+    def _ensure_entity_cache_locked(self) -> None:
+        cursor = self._conn.cursor()
+        cursor.execute("PRAGMA data_version")
+        row = cursor.fetchone()
+        ver = int(row[0]) if row else None
+        if self._entity_cache_ready and ver == self._entity_cache_version:
+            return
+        self._all_entities.clear()
+        self._entity_lower_map.clear()
+        self._entity_token_index.clear()
+        self._paren_entities.clear()
+        cursor.execute("SELECT DISTINCT entity FROM kg_index WHERE entity NOT LIKE 'CLAIM:%'")
+        for (ent,) in cursor.fetchall():
+            self._index_entity_in_mem(ent)
+        self._entity_cache_ready = True
+        self._entity_cache_version = ver
 
     def _setup_db(self):
         """Initialize schema and indices."""
@@ -51,6 +98,8 @@ class KGManager:
                         (entity, atom_id, epoch_id)
                     )
                     self._conn.commit()
+                    if self._entity_cache_ready:
+                        self._index_entity_in_mem(entity)
                     return
                 except sqlite3.OperationalError as e:
                     if "locked" in str(e).lower() and attempt < 4:
@@ -75,6 +124,9 @@ class KGManager:
                         associations
                     )
                     self._conn.commit()
+                    if self._entity_cache_ready:
+                        for ent, _, _ in associations:
+                            self._index_entity_in_mem(ent)
                     return
                 except sqlite3.OperationalError as e:
                     if "locked" in str(e).lower() and attempt < 4:
@@ -179,6 +231,65 @@ class KGManager:
                 logger.error(f"Failed to query SQLite KG for batch of entities: {e}")
                 return {ent: [] for ent in entities}
 
+    def get_entity_degrees_batch(self, entities: List[str]) -> Dict[str, int]:
+        """Batch fetch distinct atom counts for a list of entities in a single query."""
+        if not entities:
+            return {}
+        unique_ents = list(dict.fromkeys(entities))
+        with self._lock:
+            try:
+                cursor = self._conn.cursor()
+                degrees: Dict[str, int] = {e: 0 for e in unique_ents}
+                for i in range(0, len(unique_ents), 500):
+                    chunk = unique_ents[i:i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor.execute(
+                        f"SELECT entity, COUNT(DISTINCT atom_id) FROM kg_index "
+                        f"WHERE entity IN ({placeholders}) GROUP BY entity",
+                        chunk,
+                    )
+                    for ent, cnt in cursor.fetchall():
+                        degrees[ent] = int(cnt or 0)
+                return degrees
+            except Exception as e:
+                logger.error(f"Failed to batch count degrees: {e}")
+                return {ent: 0 for ent in unique_ents}
+
+    def get_associations_batch_limited(
+        self, entities: List[str], limit_per_entity: Optional[int] = None
+    ) -> Dict[str, List[List[str]]]:
+        """Retrieve up to ``limit_per_entity`` newest [atom_id, epoch_id] pairs per entity."""
+        if not entities:
+            return {}
+        if limit_per_entity is None or int(limit_per_entity) <= 0:
+            return self.get_associations_batch(entities)
+        lim = int(limit_per_entity)
+        unique_ents = list(dict.fromkeys(entities))
+        with self._lock:
+            try:
+                cursor = self._conn.cursor()
+                results: Dict[str, List[List[str]]] = {e: [] for e in unique_ents}
+                for i in range(0, len(unique_ents), 500):
+                    chunk = unique_ents[i:i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor.execute(
+                        f"""
+                        SELECT entity, atom_id, epoch_id FROM (
+                            SELECT entity, atom_id, epoch_id,
+                                   ROW_NUMBER() OVER (PARTITION BY entity ORDER BY rowid DESC) AS rn
+                            FROM kg_index
+                            WHERE entity IN ({placeholders})
+                        ) WHERE rn <= ?
+                        """,
+                        chunk + [lim],
+                    )
+                    for ent, atom_id, epoch_id in cursor.fetchall():
+                        results[ent].append([atom_id, epoch_id])
+                return results
+            except Exception as e:
+                logger.error(f"Failed to query bounded SQLite KG batch: {e}")
+                return self.get_associations_batch(unique_ents)
+
     def clear(self) -> None:
         """Remove all associations (used between isolated benchmark cases)."""
         with self._lock:
@@ -186,6 +297,7 @@ class KGManager:
                 cursor = self._conn.cursor()
                 cursor.execute("DELETE FROM kg_index")
                 self._conn.commit()
+                self._invalidate_entity_cache()
             except Exception as e:
                 logger.error(f"Failed to clear SQLite KG: {e}")
 
@@ -313,19 +425,30 @@ class KGManager:
             return []
         with self._lock:
             try:
-                cursor = self._conn.cursor()
-                conditions = []
-                params = []
-                for w in sig_words:
-                    conditions.append("entity LIKE ?")
-                    params.append(f"%{w}%")
-                
-                # Also always pull entities with parentheses for acronym matches
-                conditions.append("entity LIKE '%(%)%'")
-                
-                query = "SELECT DISTINCT entity FROM kg_index WHERE " + " OR ".join(conditions)
-                cursor.execute(query, params)
-                return [row[0] for row in cursor.fetchall()]
+                self._ensure_entity_cache_locked()
+                if not self._all_entities:
+                    return []
+                matched: Set[str] = set(self._paren_entities)
+                tok_index = self._entity_token_index
+                lower_words = [w.lower() for w in sig_words if w]
+                # Fast exact token lookup first
+                unmatched_words = []
+                for w in lower_words:
+                    hits = tok_index.get(w)
+                    if hits:
+                        matched.update(hits)
+                    else:
+                        unmatched_words.append(w)
+                # Substring fallback only for words that didn't hit exact token index
+                if unmatched_words and len(self._all_entities) <= 50_000:
+                    for ent, ent_l in self._entity_lower_map.items():
+                        if ent in matched:
+                            continue
+                        for w in unmatched_words:
+                            if w in ent_l:
+                                matched.add(ent)
+                                break
+                return list(matched)
             except Exception as e:
                 logger.error(f"Failed to fetch candidate entities for {sig_words}: {e}")
                 return []
@@ -364,6 +487,7 @@ class KGManager:
                             chunk
                         )
                     self._conn.commit()
+                    self._invalidate_entity_cache()
                     return
                 except sqlite3.OperationalError as e:
                     if "locked" in str(e).lower() and attempt < 4:

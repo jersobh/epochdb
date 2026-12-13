@@ -237,7 +237,9 @@ class HotTier:
                 pass
         return True
 
-    def query_vector(self, query_emb: np.ndarray, top_k: int = 5) -> List[UnifiedMemoryAtom]:
+    def query_vector_with_scores(
+        self, query_emb: np.ndarray, top_k: int = 5
+    ) -> List[Tuple[UnifiedMemoryAtom, float]]:
         current_count = self.vector_index.get_current_count()
         if current_count == 0 or not self.atoms:
             return []
@@ -251,17 +253,26 @@ class HotTier:
         # neighbours than active atoms makes knn_query raise when a hard delete
         # has removed all (or most) labels from the index.
         actual_k = min(top_k, len(self.atoms))
-        labels, _ = self.vector_index.knn_query([query_emb], k=actual_k)
+        self.vector_index.set_ef(max(actual_k, 64))
+        labels, distances = self.vector_index.knn_query([query_emb], k=actual_k)
 
-        results = []
-        for int_lbl in labels[0]:
-            if int_lbl in self.int_to_uuid:
-                uuid_str = self.int_to_uuid[int_lbl]
-                atom = self.atoms.get(uuid_str)
+        has_signal = bool(np.any(query_emb))
+        results: List[Tuple[UnifiedMemoryAtom, float]] = []
+        int_to_uuid = self.int_to_uuid
+        atoms = self.atoms
+        for int_lbl, dist in zip(labels[0], distances[0]):
+            uuid_str = int_to_uuid.get(int(int_lbl))
+            if uuid_str is not None:
+                atom = atoms.get(uuid_str)
                 if atom is not None:
-                    results.append(atom)
+                    # hnswlib cosine space returns distance = 1 - cosine_similarity
+                    sim = (1.0 - float(dist)) if (has_signal and atom.embedding.any()) else 0.0
+                    results.append((atom, sim))
 
         return results
+
+    def query_vector(self, query_emb: np.ndarray, top_k: int = 5) -> List[UnifiedMemoryAtom]:
+        return [atom for atom, _ in self.query_vector_with_scores(query_emb, top_k=top_k)]
 
     def clear(self):
         """Called upon Epoch Expiry after serialization."""

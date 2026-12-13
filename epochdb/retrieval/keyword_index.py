@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import heapq
 import math
 import re
 from collections import Counter, defaultdict
@@ -24,6 +26,7 @@ _DAY_MAP = {
 }
 
 
+@functools.lru_cache(maxsize=65536)
 def _light_stem(token: str) -> str:
     """Aggressive-enough English stem for memory QA (days, plurals, verbs)."""
     t = _DAY_MAP.get(token, token)
@@ -71,74 +74,84 @@ class KeywordIndex:
     """Inverted index with BM25 scoring over hot-tier atom text."""
 
     def __init__(self) -> None:
-        self._doc_tokens: Dict[str, List[str]] = {}
+        self._doc_terms: Dict[str, Tuple[str, ...]] = {}
         self._doc_lengths: Dict[str, int] = {}
-        self._postings: Dict[str, Set[str]] = defaultdict(set)
+        self._postings: Dict[str, Dict[str, int]] = defaultdict(dict)
+        self._total_doc_len: int = 0
         self._avgdl: float = 0.0
 
     def __len__(self) -> int:
-        return len(self._doc_tokens)
+        return len(self._doc_lengths)
 
     def index(self, atom_id: str, text: str) -> None:
-        self.remove(atom_id)
+        if atom_id in self._doc_lengths:
+            self.remove(atom_id)
         tokens = tokenize(text)
         if not tokens:
             return
-        self._doc_tokens[atom_id] = tokens
-        self._doc_lengths[atom_id] = len(tokens)
-        for term in set(tokens):
-            self._postings[term].add(atom_id)
-        self._recompute_avgdl()
+        tf_map = Counter(tokens)
+        doc_len = len(tokens)
+        self._doc_terms[atom_id] = tuple(tf_map.keys())
+        self._doc_lengths[atom_id] = doc_len
+        self._total_doc_len += doc_len
+        self._avgdl = self._total_doc_len / len(self._doc_lengths)
+        postings = self._postings
+        for term, tf in tf_map.items():
+            postings[term][atom_id] = tf
 
     def remove(self, atom_id: str) -> None:
-        tokens = self._doc_tokens.pop(atom_id, None)
-        self._doc_lengths.pop(atom_id, None)
-        if not tokens:
+        terms = self._doc_terms.pop(atom_id, None)
+        doc_len = self._doc_lengths.pop(atom_id, None)
+        if terms is None:
             return
-        for term in set(tokens):
-            posting = self._postings.get(term)
+        self._total_doc_len -= doc_len or 0
+        n_docs = len(self._doc_lengths)
+        self._avgdl = (self._total_doc_len / n_docs) if n_docs else 0.0
+        postings = self._postings
+        for term in terms:
+            posting = postings.get(term)
             if posting is None:
                 continue
-            posting.discard(atom_id)
+            posting.pop(atom_id, None)
             if not posting:
-                self._postings.pop(term, None)
-        self._recompute_avgdl()
+                postings.pop(term, None)
 
     def clear(self) -> None:
-        self._doc_tokens.clear()
+        self._doc_terms.clear()
         self._doc_lengths.clear()
         self._postings.clear()
+        self._total_doc_len = 0
         self._avgdl = 0.0
-
-    def _recompute_avgdl(self) -> None:
-        if not self._doc_lengths:
-            self._avgdl = 0.0
-            return
-        self._avgdl = sum(self._doc_lengths.values()) / len(self._doc_lengths)
 
     def search(self, query: str, top_k: int = 50) -> List[Tuple[str, float]]:
         query_tokens = tokenize(query)
-        if not query_tokens or not self._doc_tokens:
+        n_docs = len(self._doc_lengths)
+        if not query_tokens or not n_docs:
             return []
 
-        n_docs = len(self._doc_tokens)
         scores: Dict[str, float] = defaultdict(float)
+        postings = self._postings
+        doc_lengths = self._doc_lengths
+        avgdl = self._avgdl or 1.0
+        k1_1 = _K1 + 1.0
+        k1_base = _K1 * (1.0 - _B)
+        k1_b_inv_avgdl = (_K1 * _B) / avgdl
 
-        for term in query_tokens:
-            posting = self._postings.get(term)
+        for term, qtf in Counter(query_tokens).items():
+            posting = postings.get(term)
             if not posting:
                 continue
             df = len(posting)
-            idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
-            for atom_id in posting:
-                tokens = self._doc_tokens[atom_id]
-                tf = tokens.count(term)
-                dl = self._doc_lengths[atom_id]
-                denom = tf + _K1 * (1.0 - _B + _B * (dl / (self._avgdl or 1.0)))
-                scores[atom_id] += idf * (tf * (_K1 + 1.0)) / (denom or 1.0)
+            idf_scaled = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) * k1_1 * qtf
+            for atom_id, tf in posting.items():
+                denom = tf + k1_base + k1_b_inv_avgdl * doc_lengths[atom_id]
+                scores[atom_id] += (idf_scaled * tf) / denom
 
-        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
-        return ranked[:top_k]
+        if not scores:
+            return []
+        if len(scores) <= top_k:
+            return sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        return heapq.nlargest(top_k, scores.items(), key=lambda item: item[1])
 
 
 def score_text_overlap(query: str, document: str) -> float:

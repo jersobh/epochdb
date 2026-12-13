@@ -4,18 +4,32 @@ import json
 import logging
 import re
 from typing import List, Optional, Dict, Any, Tuple
-from pydantic import BaseModel, Field
+
+try:
+    from pydantic import BaseModel, Field
+
+    class QueryRouting(BaseModel):
+        query_type: str = Field(description="One of: 'semantic', 'relational', 'temporal', 'quantitative', 'composite'")
+        sub_queries: List[str] = Field(description="For composite queries, the sub-queries to execute. For others, the list containing the single original query.")
+        entity_id: Optional[str] = Field(None, description="The specific entity ID if the query is relational or temporal (e.g. 'Jeff', 'temperature')")
+        quantitative_field: Optional[str] = Field(None, description="The quantitative field to query (e.g. 'power_usage', 'price')")
+        quantitative_op: Optional[str] = Field(None, description="The comparison operator (e.g. '>', '<', '==')")
+        quantitative_value: Optional[float] = Field(None, description="The numeric value to compare against")
+        reasoning: str = Field(description="Brief explanation of the routing decisions")
+except ImportError:
+    from dataclasses import dataclass
+
+    @dataclass
+    class QueryRouting:  # type: ignore[no-redef]
+        query_type: str
+        sub_queries: List[str]
+        reasoning: str = ""
+        entity_id: Optional[str] = None
+        quantitative_field: Optional[str] = None
+        quantitative_op: Optional[str] = None
+        quantitative_value: Optional[float] = None
 
 logger = logging.getLogger(__name__)
-
-class QueryRouting(BaseModel):
-    query_type: str = Field(description="One of: 'semantic', 'relational', 'temporal', 'quantitative', 'composite'")
-    sub_queries: List[str] = Field(description="For composite queries, the sub-queries to execute. For others, the list containing the single original query.")
-    entity_id: Optional[str] = Field(None, description="The specific entity ID if the query is relational or temporal (e.g. 'Jeff', 'temperature')")
-    quantitative_field: Optional[str] = Field(None, description="The quantitative field to query (e.g. 'power_usage', 'price')")
-    quantitative_op: Optional[str] = Field(None, description="The comparison operator (e.g. '>', '<', '==')")
-    quantitative_value: Optional[float] = Field(None, description="The numeric value to compare against")
-    reasoning: str = Field(description="Brief explanation of the routing decisions")
 
 class AdaptiveRouter:
     def __init__(self, db: "EpochDB", model_id: Optional[str] = None):

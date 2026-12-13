@@ -1,5 +1,6 @@
 import concurrent.futures
 import logging
+import math
 import re
 import threading
 from dataclasses import replace
@@ -166,39 +167,69 @@ class RetrievalManager:
         self,
         query_entities: Set[str],
         query_emb: np.ndarray,
-        add_candidate: Callable[[UnifiedMemoryAtom, float], None],
+        add_candidate: Callable[..., None],
         candidates: Dict[str, tuple],
+        q_norm: Optional[float] = None,
     ) -> None:
+        if not query_entities:
+            return
         fetch_cap = self.topic_lock_fetch_cap
         limit = fetch_cap if fetch_cap and fetch_cap > 0 else None
-        for qe in query_entities:
-            associations = self.kg_manager.get_associations(qe, limit=limit)
-            if not associations:
-                continue
-            epoch_to_atom_ids: Dict[str, List[str]] = {}
-            for a_id, ep_id in associations:
-                if a_id not in candidates:
-                    epoch_to_atom_ids.setdefault(ep_id, []).append(a_id)
+        if q_norm is None:
+            q_norm = float(np.linalg.norm(query_emb))
+        has_q = q_norm > 1e-10
+        q_len = len(query_emb)
 
-            for ep_id, a_ids in epoch_to_atom_ids.items():
-                atoms = self.cold_tier.load_atom_metadata(ep_id, a_ids)
+        # Batch fetch associations for all query entities in a single SQLite call
+        assoc_map = self.kg_manager.get_associations_batch_limited(
+            list(query_entities), limit_per_entity=limit
+        )
+        epoch_to_atom_ids: Dict[str, Set[str]] = {}
+        hot_ids: Set[str] = set()
+        for associations in assoc_map.values():
+            for a_id, ep_id in associations:
+                if a_id in candidates:
+                    continue
+                if a_id in self.hot_tier.atoms:
+                    hot_ids.add(a_id)
+                else:
+                    epoch_to_atom_ids.setdefault(ep_id, set()).add(a_id)
+
+        for a_id in hot_ids:
+            a = self.hot_tier.atoms[a_id]
+            sim = 0.0
+            if has_q and len(a.embedding) == q_len:
+                en = float(np.linalg.norm(a.embedding))
+                if en > 1e-10:
+                    sim = float(np.dot(a.embedding, query_emb)) / (en * q_norm)
+            add_candidate(a, sim)
+
+        if epoch_to_atom_ids:
+            if len(epoch_to_atom_ids) == 1:
+                ep_id, a_ids = next(iter(epoch_to_atom_ids.items()))
+                cold_batches = [self.cold_tier.load_atom_metadata(ep_id, list(a_ids))]
+            else:
+                pool = self._get_search_pool()
+                futs = [
+                    pool.submit(self.cold_tier.load_atom_metadata, ep_id, list(a_ids))
+                    for ep_id, a_ids in epoch_to_atom_ids.items()
+                ]
+                cold_batches = []
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        cold_batches.append(fut.result())
+                    except Exception as e:
+                        logger.error(f"Entity seeding cold load failed: {e}")
+
+            for atoms in cold_batches:
                 for a in atoms:
                     sim = 0.0
-                    if query_emb.any() and a.embedding.any():
-                        sim = np.dot(a.embedding, query_emb) / (
-                            np.linalg.norm(a.embedding) * np.linalg.norm(query_emb) + 1e-10
-                        )
-                    add_candidate(a, float(sim) + 0.5)
-
-            for a_id, _ in associations:
-                if a_id in self.hot_tier.atoms and a_id not in candidates:
-                    a = self.hot_tier.atoms[a_id]
-                    sim = 0.0
-                    if query_emb.any() and a.embedding.any():
-                        sim = np.dot(a.embedding, query_emb) / (
-                            np.linalg.norm(a.embedding) * np.linalg.norm(query_emb) + 1e-10
-                        )
-                    add_candidate(a, float(sim) + 0.5)
+                    if has_q and len(a.embedding) == q_len:
+                        en = float(np.linalg.norm(a.embedding))
+                        if en > 1e-10:
+                            sim = float(np.dot(a.embedding, query_emb)) / (en * q_norm)
+                    a.access_count += self._access_deltas.get(a.id, 0)
+                    add_candidate(a, sim)
 
     def _bootstrap_entities_from_hits(
         self,
@@ -207,22 +238,32 @@ class RetrievalManager:
         query_entities: Set[str],
         min_score: float = 0.5,
         max_hits: int = 2,
+        max_hub_degree: int = 250,
     ) -> Set[str]:
-        """Add subject/object entities from the strongest semantic hits."""
+        """Add subject/object entities from the strongest semantic hits (skipping mega-hubs)."""
         added: Set[str] = set()
         if query_entities:
             return added
         ranked = sorted(hits, key=lambda x: x[1], reverse=True)
+        candidate_ents: List[str] = []
+        seen_cands: Set[str] = set()
         for atom, score in ranked[:max_hits]:
             if score <= min_score:
                 continue
             for s, p, o in atom.triples:
-                if s not in query_entities:
-                    query_entities.add(s)
-                    added.add(s)
-                if o not in query_entities:
-                    query_entities.add(o)
-                    added.add(o)
+                if s and s not in query_entities and s not in seen_cands:
+                    seen_cands.add(s)
+                    candidate_ents.append(s)
+                if o and o not in query_entities and o not in seen_cands:
+                    seen_cands.add(o)
+                    candidate_ents.append(o)
+        if not candidate_ents:
+            return added
+        degrees = self.kg_manager.get_entity_degrees_batch(candidate_ents)
+        for ent in candidate_ents:
+            if degrees.get(ent, 0) <= max_hub_degree:
+                query_entities.add(ent)
+                added.add(ent)
         return added
 
     def _fetch_atom_by_id(self, atom_id: str, epoch_id: str) -> UnifiedMemoryAtom:
@@ -367,16 +408,32 @@ class RetrievalManager:
         # Freeze the original query intent before graph expansion contaminates it.
         # get_topic_boost MUST score against this, not the expanded set.
         original_query_entities = frozenset(query_entities)
-        # Candidates: {atom_id: (atom, semantic_similarity)}
+        # Candidates: {atom_id: (atom, dense_cosine_similarity)}
         candidates: Dict[str, tuple] = {}
+        q_norm = float(np.linalg.norm(query_emb))
+        has_q = q_norm > 1e-10
+        q_len = len(query_emb)
 
-        def add_candidate(atom: UnifiedMemoryAtom, score: float):
-            if atom.id in candidates:
-                existing_atom, _ = candidates[atom.id]
-                if atom.created_at <= existing_atom.created_at:
+        def _cos_sim(emb: Optional[np.ndarray]) -> float:
+            if not has_q or emb is None or len(emb) != q_len:
+                return 0.0
+            en = float(np.linalg.norm(emb))
+            return (float(np.dot(emb, query_emb)) / (en * q_norm)) if en > 1e-10 else 0.0
+
+        def add_candidate(atom: UnifiedMemoryAtom, score: float, is_dense: bool = True):
+            existing = candidates.get(atom.id)
+            if existing is not None:
+                existing_atom, existing_score = existing
+                # Upgrade an embedding-less cold keyword hit when a full atom arrives
+                if len(existing_atom.embedding) == 0 and len(atom.embedding) > 0:
+                    candidates[atom.id] = (atom, score if is_dense else existing_score)
                     return
-            candidates[atom.id] = (atom, score)
-
+                if atom.created_at > existing_atom.created_at:
+                    candidates[atom.id] = (atom, score if is_dense else existing_score)
+                elif is_dense and score > existing_score:
+                    candidates[atom.id] = (existing_atom, score)
+                return
+            candidates[atom.id] = (atom, score if is_dense else 0.0)
 
         # --- Quantitative Intent Extraction ---
         # "high power usage" -> (field="power_usage", op=">", threshold=learned/heuristic)
@@ -385,17 +442,9 @@ class RetrievalManager:
         # --- 1. Semantic Hook: Hot Tier ---
         # We fetch a larger pool to allow RRF and Topic Locking to function.
         cand_k = max(top_k * 10, 100)
-        hot_hits = self.hot_tier.query_vector(query_emb, top_k=cand_k)
-        hot_scored = []
-        for atom in hot_hits:
-            if len(atom.embedding) == len(query_emb):
-                score = np.dot(atom.embedding, query_emb) / (
-                    np.linalg.norm(atom.embedding) * np.linalg.norm(query_emb) + 1e-10
-                )
-            else:
-                score = 0.0
-            add_candidate(atom, float(score))
-            hot_scored.append((atom, float(score)))
+        hot_scored = self.hot_tier.query_vector_with_scores(query_emb, top_k=cand_k)
+        for atom, score in hot_scored:
+            add_candidate(atom, float(score), is_dense=True)
 
         # --- Semantic Bootstrapping (hot, then later cold if still empty) ---
         self._bootstrap_entities_from_hits(hot_scored, query_emb, query_entities)
@@ -403,7 +452,7 @@ class RetrievalManager:
         # --- 1a. Entity Hook: Global KG Seeding ---
         if query_entities:
             self._seed_entity_candidates(
-                query_entities, query_emb, add_candidate, candidates
+                query_entities, query_emb, add_candidate, candidates, q_norm=q_norm
             )
 
         # --- 1a2. Keyword Hook: Hot + probed cold tiers (BM25 / lexical overlap) ---
@@ -413,13 +462,16 @@ class RetrievalManager:
         keyword_scores: Dict[str, float] = {}
         # One BM25 winner per subquery facet (multi-intent asks).
         facet_winners: List[str] = []
+        full_query_hot_top2: Set[str] = set()
         keyword_queries: List[str] = []
         if query_text and query_text.strip():
             keyword_queries = decompose_query(query_text)
-            for q_part in keyword_queries:
+            for q_idx, q_part in enumerate(keyword_queries):
                 hits = self.hot_tier.keyword_index.search(
                     q_part, top_k=max(cand_k, 64)
                 )
+                if q_idx == 0 and hits:
+                    full_query_hot_top2 = {aid for aid, _ in hits[:2]}
                 peak = hits[0][1] if hits else 0.0
                 winner_picked = False
                 for atom_id, score in hits:
@@ -434,10 +486,10 @@ class RetrievalManager:
                         facet_winners.append(atom_id)
                         winner_picked = True
                     norm = float(score) / peak if peak > 1e-9 else 0.0
-                    keyword_scores[atom_id] = max(
-                        keyword_scores.get(atom_id, 0.0), norm
-                    )
-                    add_candidate(atom, float(score))
+                    if norm > keyword_scores.get(atom_id, 0.0):
+                        keyword_scores[atom_id] = norm
+                    if atom_id not in candidates:
+                        add_candidate(atom, _cos_sim(atom.embedding), is_dense=True)
 
         # --- 1b. Semantic Hook: Cold Tier (probed epochs, not a full broadcast) ---
         plan = self.plan_cold_search(
@@ -447,6 +499,24 @@ class RetrievalManager:
         )
         self.last_probe_plan = plan
         epochs = plan.epochs
+
+        if epochs:
+            pool = self._get_search_pool()
+            future_to_epoch = {
+                pool.submit(self.cold_tier.search_epoch, epoch, query_emb, cand_k): epoch
+                for epoch in epochs
+            }
+            for future in concurrent.futures.as_completed(future_to_epoch):
+                try:
+                    cold_hits = future.result()
+                    for atom in cold_hits:
+                        if len(atom.embedding) != q_len:
+                            continue
+                        sim = _cos_sim(atom.embedding)
+                        atom.access_count += self._access_deltas.get(atom.id, 0)
+                        add_candidate(atom, sim, is_dense=True)
+                except Exception as e:
+                    logger.error(f"Search failed for epoch {future_to_epoch[future]}: {e}")
 
         if keyword_queries:
             kw_epochs = epochs if epochs else self.cold_tier.get_all_epochs()
@@ -465,31 +535,11 @@ class RetrievalManager:
                         facet_winners.append(atom.id)
                         winner_picked = True
                     norm = float(score) / peak if peak > 1e-9 else 0.0
-                    keyword_scores[atom.id] = max(
-                        keyword_scores.get(atom.id, 0.0), norm
-                    )
-                    atom.access_count += self._access_deltas.get(atom.id, 0)
-                    add_candidate(atom, float(score))
-
-        if epochs:
-            pool = self._get_search_pool()
-            future_to_epoch = {
-                pool.submit(self.cold_tier.search_epoch, epoch, query_emb, cand_k): epoch
-                for epoch in epochs
-            }
-            for future in concurrent.futures.as_completed(future_to_epoch):
-                try:
-                    cold_hits = future.result()
-                    for atom in cold_hits:
-                        if len(atom.embedding) != len(query_emb):
-                            continue
-                        sim = np.dot(atom.embedding, query_emb) / (
-                            np.linalg.norm(atom.embedding) * np.linalg.norm(query_emb) + 1e-10
-                        )
+                    if norm > keyword_scores.get(atom.id, 0.0):
+                        keyword_scores[atom.id] = norm
+                    if atom.id not in candidates:
                         atom.access_count += self._access_deltas.get(atom.id, 0)
-                        add_candidate(atom, float(sim))
-                except Exception as e:
-                    logger.error(f"Search failed for epoch {future_to_epoch[future]}: {e}")
+                        add_candidate(atom, 0.0, is_dense=False)
 
         # After a flush the hot tier is empty; bootstrap from probed cold hits
         # and seed any newly discovered entities without re-scanning every epoch.
@@ -499,87 +549,176 @@ class RetrievalManager:
             )
             if added:
                 self._seed_entity_candidates(
-                    added, query_emb, add_candidate, candidates
+                    added, query_emb, add_candidate, candidates, q_norm=q_norm
                 )
 
-        # --- 2. Relational Expansion via Global KG ---
-        # This doubles as our Entity Extraction: if a candidate atom mentions an entity 
-        # that was also in our query (heuristically), it gets a Factor C boost.
-        if expand_hops > 0:
-            # Sort candidates by similarity score and expand only the most promising ones
-            sorted_candidates = sorted(candidates.items(), key=lambda x: x[1][1], reverse=True)
-            expansion_limit = max(top_k, 50)
-            expansion_set = {k for k, _ in sorted_candidates[:expansion_limit]}
-            
-            for _ in range(expand_hops):
-                new_neighbors: Set[str] = set()
-                
-                # Gather all unique entities to query associations for in a single batch
-                all_entities_to_expand = set()
-                atom_entities_map = {}
+        # --- 2. Scalable Relational Expansion via Global KG (Hub-Aware Beam Search) ---
+        hop_scores: Dict[str, float] = {}
+        if expand_hops > 0 and candidates:
+            beam_width = min(max(top_k * 2, 16), 36)
+            max_hub_degree = 250
+            max_hop_neighbors = max(top_k * 12, 160)
+
+            def _seed_priority(item: Tuple[str, tuple]) -> float:
+                aid, (atom, sim) = item
+                kw = keyword_scores.get(aid, 0.0)
+                ent_bonus = 0.0
+                if original_query_entities and atom.triples:
+                    for s, _, o in atom.triples:
+                        if s in original_query_entities or o in original_query_entities:
+                            ent_bonus = 0.35
+                            break
+                return max(float(sim), kw) + ent_bonus
+
+            sorted_candidates = sorted(
+                candidates.items(), key=_seed_priority, reverse=True
+            )
+            expansion_set: Set[str] = set()
+            for aid, (atom, sim) in sorted_candidates[:beam_width]:
+                expansion_set.add(aid)
+                hop_scores[aid] = max(float(sim), keyword_scores.get(aid, 0.0), 0.25)
+
+            visited_atoms: Set[str] = set()
+            visited_entities: Set[str] = set()
+
+            for hop_idx in range(1, expand_hops + 1):
+                if not expansion_set:
+                    break
+                decay = 0.78 ** hop_idx
+                per_entity_cap = 36 if hop_idx == 1 else 24
+
+                # Gather unvisited entities from the current frontier
+                entities_to_expand: Set[str] = set()
+                atom_entities_map: Dict[str, Set[str]] = {}
                 for a_id in expansion_set:
+                    if a_id in visited_atoms:
+                        continue
+                    visited_atoms.add(a_id)
                     atom_data = candidates.get(a_id)
                     if not atom_data:
                         continue
                     atom = atom_data[0]
-                    entities = set()
-                    for subj, pred, obj in atom.triples:
-                        entities.add(subj)
-                        entities.add(obj)
-                    atom_entities_map[a_id] = entities
-                    all_entities_to_expand.update(entities)
-                
-                # Batch fetch associations for all entities at once
-                associations_batch = self.kg_manager.get_associations_batch(list(all_entities_to_expand))
-                
-                for a_id in expansion_set:
-                    entities = atom_entities_map.get(a_id, set())
-                    for ent in entities:
-                        associations = associations_batch.get(ent)
-                        if associations:
-                            # Process neighbors
-                            epoch_to_atom_ids: Dict[str, List[str]] = {}
-                            for neighbor_atom_id, epoch_id in associations:
-                                if neighbor_atom_id not in candidates:
-                                    if epoch_id not in epoch_to_atom_ids:
-                                        epoch_to_atom_ids[epoch_id] = []
-                                    epoch_to_atom_ids[epoch_id].append(neighbor_atom_id)
-                                else:
-                                    # If already in candidates, we still verify it's a valid 
-                                    # entity match for the current query context.
-                                    query_entities.add(ent)
-                            
-                            for epoch_id, atom_ids in epoch_to_atom_ids.items():
-                                n_atoms = []
-                                missing_atom_ids = []
-                                for aid in atom_ids:
-                                    if aid in self.hot_tier.atoms:
-                                        n_atoms.append(self.hot_tier.atoms[aid])
-                                    else:
-                                        missing_atom_ids.append(aid)
-                                
-                                if missing_atom_ids:
-                                    n_atoms.extend(self.cold_tier.load_atom_metadata(epoch_id, missing_atom_ids))
+                    ents: Set[str] = set()
+                    for subj, _, obj in atom.triples:
+                        if subj and subj not in visited_entities:
+                            ents.add(subj)
+                        if obj and obj not in visited_entities:
+                            ents.add(obj)
+                    if ents:
+                        atom_entities_map[a_id] = ents
+                        entities_to_expand.update(ents)
 
-                                for n_atom in n_atoms:
-                                    if len(n_atom.embedding) == len(query_emb):
-                                         sim = np.dot(n_atom.embedding, query_emb) / (
-                                            np.linalg.norm(n_atom.embedding) * np.linalg.norm(query_emb) + 1e-10
-                                         )
-                                         # AUTO-BOOST: if we reached this atom via a KG hop, 
-                                         # it should count as an entity match for Factor C.
-                                         query_entities.add(ent)
-                                         new_neighbors.add(n_atom.id)
-                                         add_candidate(n_atom, float(sim))
-                
-                # For next hop, only expand the newly found neighbors up to expansion_limit
-                if len(new_neighbors) > expansion_limit:
+                if not entities_to_expand:
+                    break
+
+                # Hub-aware degree filtering (1 batch SQL query)
+                ent_list = list(entities_to_expand)
+                degrees = self.kg_manager.get_entity_degrees_batch(ent_list)
+                filtered_entities = [
+                    e for e in ent_list
+                    if 0 < degrees.get(e, 0) <= max_hub_degree or e in original_query_entities
+                ]
+                visited_entities.update(entities_to_expand)
+                if not filtered_entities:
+                    break
+
+                # Bounded batch association fetch (prevents hub explosion)
+                associations_batch = self.kg_manager.get_associations_batch_limited(
+                    filtered_entities, limit_per_entity=per_entity_cap
+                )
+
+                # Coalesce all missing cold-tier loads across the ENTIRE hop
+                missing_by_epoch: Dict[str, Set[str]] = {}
+                # neighbor_id -> (best_parent_path_score, bridge_entity)
+                discovered_edges: Dict[str, Tuple[float, str]] = {}
+
+                for a_id, ents in atom_entities_map.items():
+                    parent_score = hop_scores.get(a_id, 0.3)
+                    for ent in ents:
+                        associations = associations_batch.get(ent)
+                        if not associations:
+                            continue
+                        deg = degrees.get(ent, 1)
+                        idf = 1.0 / math.log2(2.0 + deg)
+                        edge_score = parent_score * decay * idf
+                        for neighbor_atom_id, epoch_id in associations:
+                            if neighbor_atom_id == a_id:
+                                continue
+                            if neighbor_atom_id in candidates:
+                                query_entities.add(ent)
+                                if edge_score > hop_scores.get(neighbor_atom_id, 0.0):
+                                    hop_scores[neighbor_atom_id] = edge_score
+                                continue
+                            prev = discovered_edges.get(neighbor_atom_id)
+                            if prev is None or edge_score > prev[0]:
+                                discovered_edges[neighbor_atom_id] = (edge_score, ent)
+                            if neighbor_atom_id not in self.hot_tier.atoms:
+                                missing_by_epoch.setdefault(epoch_id, set()).add(neighbor_atom_id)
+
+                if not discovered_edges:
+                    break
+
+                # Cap newly materialized neighbors per hop by edge specificity
+                if len(discovered_edges) > max_hop_neighbors:
+                    top_edges = sorted(
+                        discovered_edges.items(), key=lambda x: x[1][0], reverse=True
+                    )[:max_hop_neighbors]
+                    allowed_ids = {aid for aid, _ in top_edges}
+                    discovered_edges = dict(top_edges)
+                    missing_by_epoch = {
+                        ep: (aids & allowed_ids)
+                        for ep, aids in missing_by_epoch.items()
+                        if (aids & allowed_ids)
+                    }
+
+                loaded_atoms: List[UnifiedMemoryAtom] = []
+                for aid in discovered_edges:
+                    hot_a = self.hot_tier.atoms.get(aid)
+                    if hot_a is not None:
+                        loaded_atoms.append(hot_a)
+
+                if missing_by_epoch:
+                    if len(missing_by_epoch) == 1:
+                        ep_id, aids = next(iter(missing_by_epoch.items()))
+                        loaded_atoms.extend(
+                            self.cold_tier.load_atom_metadata(ep_id, list(aids))
+                        )
+                    else:
+                        pool = self._get_search_pool()
+                        futs = [
+                            pool.submit(self.cold_tier.load_atom_metadata, ep_id, list(aids))
+                            for ep_id, aids in missing_by_epoch.items()
+                        ]
+                        for fut in concurrent.futures.as_completed(futs):
+                            try:
+                                loaded_atoms.extend(fut.result())
+                            except Exception as e:
+                                logger.error(f"Multi-hop cold batch load failed: {e}")
+
+                new_neighbors: Set[str] = set()
+                for n_atom in loaded_atoms:
+                    edge_info = discovered_edges.get(n_atom.id)
+                    if edge_info is None:
+                        continue
+                    edge_score, ent = edge_info
+                    sim = _cos_sim(n_atom.embedding)
+                    if n_atom.id not in self.hot_tier.atoms:
+                        n_atom.access_count += self._access_deltas.get(n_atom.id, 0)
+                    query_entities.add(ent)
+                    new_neighbors.add(n_atom.id)
+                    combined_hop = edge_score + 0.45 * max(0.0, sim)
+                    if combined_hop > hop_scores.get(n_atom.id, 0.0):
+                        hop_scores[n_atom.id] = combined_hop
+                    add_candidate(n_atom, sim, is_dense=True)
+
+                # Beam selection for next hop: rank by path score (keeps low-cosine bridges alive!)
+                if len(new_neighbors) > beam_width:
                     sorted_neighbors = sorted(
                         new_neighbors,
-                        key=lambda x: candidates[x][1] if x in candidates else 0.0,
-                        reverse=True
+                        key=lambda aid: hop_scores.get(aid, 0.0),
+                        reverse=True,
                     )
-                    expansion_set = set(sorted_neighbors[:expansion_limit])
+                    expansion_set = set(sorted_neighbors[:beam_width])
                 else:
                     expansion_set = new_neighbors
 
@@ -649,9 +788,13 @@ class RetrievalManager:
                 else:
                     active_states[state_key] = atom
 
-        # 2. Base RRF Ranks
+        # 2. Base RRF Ranks (tie-aware: zero-signal atoms share bottom rank instead of arbitrary order)
+        n_unique = len(unique_results)
         unique_results.sort(key=lambda x: x[1], reverse=True)
-        semantic_ranks = {x[0].id: i for i, x in enumerate(unique_results)}
+        semantic_ranks = {
+            x[0].id: (i if x[1] > 1e-6 else n_unique)
+            for i, x in enumerate(unique_results)
+        }
 
         unique_results.sort(key=lambda x: (x[0].created_at, x[0].id), reverse=True)
         recency_ranks = {x[0].id: i for i, x in enumerate(unique_results)}
@@ -668,8 +811,12 @@ class RetrievalManager:
         if not query_entities:
             entity_ranks = {x[0].id: 0 for x in unique_results}
         else:
-            unique_results.sort(key=lambda x: get_overlap(x[0]), reverse=True)
-            entity_ranks = {x[0].id: i for i, x in enumerate(unique_results)}
+            overlaps = {x[0].id: get_overlap(x[0]) for x in unique_results}
+            unique_results.sort(key=lambda x: overlaps[x[0].id], reverse=True)
+            entity_ranks = {
+                x[0].id: (i if overlaps[x[0].id] > 0 else n_unique)
+                for i, x in enumerate(unique_results)
+            }
         # 3. Quantitative Relevance Rank (The 5th Signal)
         def get_quant_score(atom: UnifiedMemoryAtom) -> float:
             if not quant_intent or atom.payload_type not in [PayloadType.SCALAR, PayloadType.SERIES]:
@@ -698,55 +845,63 @@ class RetrievalManager:
             unique_results.sort(
                 key=lambda x: keyword_scores.get(x[0].id, 0.0), reverse=True
             )
-            keyword_ranks = {x[0].id: i for i, x in enumerate(unique_results)}
+            keyword_ranks = {
+                x[0].id: (i if keyword_scores.get(x[0].id, 0.0) > 0.0 else n_unique)
+                for i, x in enumerate(unique_results)
+            }
         else:
             keyword_ranks = {x[0].id: 0 for x in unique_results}
 
         # 3. Discrete Topic Lock (Consolidated Saliency)
-        degree_cache: Dict[str, int] = {}
-
-        def _entity_degree(entity: str) -> int:
-            if entity not in degree_cache:
-                degree_cache[entity] = self.kg_manager.get_entity_degree(entity)
-            return degree_cache[entity]
+        # Pre-fetch all original query entity degrees in ONE batch SQL query.
+        degree_cache: Dict[str, int] = (
+            self.kg_manager.get_entity_degrees_batch(list(original_query_entities))
+            if original_query_entities
+            else {}
+        )
+        orig_qe_meta = [
+            (qe.lower(), qe.lower()[:4], degree_cache.get(qe, 0) > 10)
+            for qe in original_query_entities
+        ]
 
         def get_topic_boost(atom: UnifiedMemoryAtom) -> float:
+            if not orig_qe_meta or not atom.triples:
+                return 0.0
             boost = 0.0
             # Use original_query_entities — NOT the expansion-contaminated query_entities
-            for qe in original_query_entities:
-                qe_l = qe.lower()
-                is_broad = _entity_degree(qe) > 10
-                
+            for qe_l, qe_root, is_broad in orig_qe_meta:
                 for s, p, o in atom.triples:
                     p_l = p.lower()
                     # 1. Exact Predicate Match (Intent Alignment) - High Signal
                     if qe_l == p_l:
                         boost += 15.0
                         break
-                    
                     # 2. Narrow Entity Match (Subject/Object)
-                    if qe_l in (str(s).lower(), str(o).lower()) and not is_broad:
+                    if not is_broad and (qe_l == str(s).lower() or qe_l == str(o).lower()):
                         boost += 10.0
                         break
-                    
                     # 3. Fuzzy/Partial Match - Low Signal
-                    qe_root = qe_l[:4]
                     if len(qe_root) >= 4 and qe_root in p_l:
                         boost += 5.0
                         break
-            
             return boost
 
+        has_query_text = bool(query_text and query_text.strip())
+        kw_w = 3.0 if has_query_text else 1.5
+        raw_q_tokens = (
+            [t for t in query_text.lower().replace("?", " ").split() if len(t) > 3]
+            if has_query_text
+            else []
+        )
+        n_raw_q_tokens = len(raw_q_tokens)
+
         def multi_rrf_score(atom_id: str, atom: UnifiedMemoryAtom) -> float:
-            # 5-Way RRF Fusion
+            # 5-Way RRF Fusion + Graph Path Signal
             s_rank = semantic_ranks.get(atom_id, 1000)
             r_rank = recency_ranks.get(atom_id, 1000)
             e_rank = entity_ranks.get(atom_id, 1000)
             k_rank = keyword_ranks.get(atom_id, 1000)
-            
-            # Weighted reciprocal ranks — lean harder on BM25 when query_text is set
-            # (official conversational QA is highly lexical).
-            kw_w = 3.0 if (query_text and query_text.strip()) else 1.5
+
             score = (
                 3.0 / (K + s_rank)    # Semantic (3x weight)
                 + 1.0 / (K + r_rank)  # Recency
@@ -755,22 +910,22 @@ class RetrievalManager:
                 + kw_w / (K + k_rank)  # Keyword / BM25
             )
 
+            # Multi-hop relational bridge signal (helps low-cosine chain targets survive)
+            h_sc = hop_scores.get(atom_id, 0.0)
+            if h_sc > 0.0:
+                score += 0.06 * min(h_sc, 1.5)
+
             # Topic Lock (Precision Booster)
             boost = get_topic_boost(atom)
             score += boost
 
             # Lexical overlap with the raw query (helps after cold flush when
             # dense neighbors crowd out the exact evidence turn).
-            if query_text and query_text.strip():
+            if n_raw_q_tokens:
                 payload_l = str(atom.payload).lower()
-                q_tokens = [
-                    t
-                    for t in query_text.lower().replace("?", " ").split()
-                    if len(t) > 3
-                ]
-                if q_tokens:
-                    hit = sum(1 for t in q_tokens if t in payload_l)
-                    score += 0.35 * (hit / len(q_tokens))
+                hit = sum(1 for t in raw_q_tokens if t in payload_l)
+                if hit:
+                    score += 0.35 * (hit / n_raw_q_tokens)
 
             # Supersession (Conflict resolution)
             if atom_id in superseded_ids:
@@ -786,7 +941,7 @@ class RetrievalManager:
 
         # Topic-lock SNR demotion is for entity-centric graph queries.
         # For textual QA it crushes BM25/lexical evidence — skip it then.
-        if scored_results and not (query_text and query_text.strip()):
+        if scored_results and not has_query_text:
             max_score = max(s[2] for s in scored_results)
             threshold = max(15.0, max_score * 0.8)
             has_strong_signal = max_score >= threshold
@@ -803,57 +958,49 @@ class RetrievalManager:
         # 5–10 results gets the same ranking quality as a large-k sweep.
         pool_n = max(128, top_k * 8)
         pool = scored_results[:pool_n]
-        if query_text and query_text.strip() and pool:
+        if has_query_text and pool:
             focused = focus_query(query_text)
             # Force-include per-subquery BM25 elites into the rerank pool.
             pool_ids = {a.id for a, _, _ in pool}
             pool_list = list(pool)
-            sim_by_id = {a.id: sim for a, sim, _ in pool}
             rrf_by_id = {a.id: rrf for a, _, rrf in pool}
             for eid in facet_winners:
                 if eid in pool_ids or eid in superseded_ids:
                     continue
-                atom = candidates.get(eid, (None, 0.0))[0]
-                if atom is None:
-                    atom = self.hot_tier.atoms.get(eid)
+                cand_entry = candidates.get(eid)
+                atom = cand_entry[0] if cand_entry is not None else self.hot_tier.atoms.get(eid)
                 if not self._is_search_eligible(atom, filters):
                     continue
+                cand_sim = float(cand_entry[1]) if cand_entry is not None else 0.0
                 pool_list.append(
                     (
                         atom,
-                        float(sim_by_id.get(eid, 0.0)),
+                        cand_sim,
                         float(rrf_by_id.get(eid, 0.0)),
                     )
                 )
                 pool_ids.add(eid)
 
             winner_set = set(facet_winners)
+            lex_cache: Dict[str, float] = {}
             rerank_in = []
             for atom, dense_sim, rrf_prior in pool_list:
                 if atom.id in superseded_ids:
                     continue
                 ent_ov = get_overlap(atom)
                 bm25 = float(keyword_scores.get(atom.id, 0.0))
-                if bm25 <= 0.0:
-                    bm25 = lexical_precision(focused, str(atom.payload))
                 if atom.id in winner_set:
                     bm25 = max(bm25, 1.0)
                 rerank_in.append(
                     (atom, float(dense_sim), bm25, ent_ov, float(rrf_prior))
                 )
             pre = precision_rerank(
-                focused, rerank_in, top_k=max(top_k * 3, 15)
+                focused, rerank_in, top_k=max(top_k * 3, 15), lexical_cache=lex_cache
             )
             # Prefer focused-facet winners (skip noisy full-question tops).
             pin_ids = list(facet_winners)
-            if len(keyword_queries) > 1:
-                full_top = {
-                    aid
-                    for aid, _ in self.hot_tier.keyword_index.search(
-                        keyword_queries[0], top_k=2
-                    )
-                }
-                pin_focused = [x for x in pin_ids if x not in full_top]
+            if len(keyword_queries) > 1 and full_query_hot_top2:
+                pin_focused = [x for x in pin_ids if x not in full_query_hot_top2]
                 pin_ids = pin_focused or pin_ids
 
             atom_by_id = {a.id: a for a, *_ in rerank_in}
@@ -868,6 +1015,25 @@ class RetrievalManager:
 
             pinned = []
             seen = set()
+            selected_payloads: List[Tuple[str, Set[str]]] = []
+            deferred: List[Tuple[UnifiedMemoryAtom, float]] = []
+
+            def _is_near_duplicate(atom: UnifiedMemoryAtom) -> Tuple[bool, str, Set[str]]:
+                text_l = str(atom.payload).strip().lower()
+                toks = set(content_tokens(text_l))
+                for prev_l, prev_toks in selected_payloads:
+                    # Substring check catches dual-ingest (turn vs prev+turn window)
+                    if len(text_l) >= 24 and len(prev_l) >= 24:
+                        if text_l in prev_l or prev_l in text_l:
+                            return True, text_l, toks
+                    if toks and prev_toks:
+                        inter = len(toks & prev_toks)
+                        if inter:
+                            jac = inter / len(toks | prev_toks)
+                            if jac >= 0.65:
+                                return True, text_l, toks
+                return False, text_l, toks
+
             # Fixed pin budgets (not scaled by top_k) so small-k recall is stable.
             pin_budget = 2
             for eid in pin_ids:
@@ -879,29 +1045,59 @@ class RetrievalManager:
                 ):
                     continue
                 dens = float(dense_by_id.get(eid, 0.0))
-                lex = lexical_precision(focused, str(atom.payload))
+                lex = lex_cache.get(eid)
+                if lex is None:
+                    lex = lexical_precision(focused, str(atom.payload))
                 if dens < dens_floor * 0.85 and lex < 0.18:
                     continue
-                pinned.append((atom, float(score_by_id.get(eid, 1.0)) + 0.75))
+                is_dup, txt_l, toks = _is_near_duplicate(atom)
+                sc = float(score_by_id.get(eid, 1.0)) + 0.75
                 seen.add(eid)
+                if is_dup:
+                    deferred.append((atom, sc))
+                    continue
+                pinned.append((atom, sc))
+                selected_payloads.append((txt_l, toks))
                 if len(pinned) >= pin_budget:
                     break
 
             # Dense elites: evidence often sits at dense rank 3–4 behind chitchat.
-            dense_budget = min(4, max(0, top_k - len(pinned)))
+            # Keep at least 1 slot for precision-reranked rest when top_k >= 3.
+            dense_cap = min(3, max(0, top_k - len(pinned) - (1 if top_k >= 3 else 0)))
             dense_ranked = sorted(
                 ((a, d) for a, d, *_ in rerank_in if a.id not in seen),
                 key=lambda x: x[1],
                 reverse=True,
             )
-            for atom, dens in dense_ranked[:dense_budget]:
-                pinned.append(
-                    (atom, float(score_by_id.get(atom.id, dens)) + 0.5)
-                )
+            dense_added = 0
+            for atom, dens in dense_ranked:
+                if dense_added >= dense_cap:
+                    break
+                is_dup, txt_l, toks = _is_near_duplicate(atom)
+                sc = float(score_by_id.get(atom.id, dens)) + 0.5
                 seen.add(atom.id)
+                if is_dup:
+                    deferred.append((atom, sc))
+                    continue
+                pinned.append((atom, sc))
+                selected_payloads.append((txt_l, toks))
+                dense_added += 1
 
-            rest = [(a, s) for a, s in pre if a.id not in seen]
-            unique_results = (pinned + rest)[:top_k]
+            rest = []
+            for atom, sc in pre:
+                if atom.id in seen:
+                    continue
+                is_dup, txt_l, toks = _is_near_duplicate(atom)
+                seen.add(atom.id)
+                if is_dup:
+                    deferred.append((atom, sc))
+                    continue
+                rest.append((atom, sc))
+                selected_payloads.append((txt_l, toks))
+                if len(pinned) + len(rest) >= top_k:
+                    break
+
+            unique_results = (pinned + rest + deferred)[:top_k]
         else:
             unique_results = [
                 (a, sc)
