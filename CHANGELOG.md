@@ -6,6 +6,32 @@
 
 All notable changes to EpochDB will be documented in this file.
 
+## [1.15.1] - 2026-12-13
+### Added
+- **Native GLiNER extraction support**: `HuggingFaceFactExtractor` now natively detects and loads `gliner_uni_encoder_span` checkpoints (such as `jersobh/epochdb-extractor`) via `gliner.GLiNER`, with in-process shared model caching (`_SHARED_HF_MODELS`) and on-disk caching.
+- Added `gliner>=0.2.0` to `[project.optional-dependencies] extraction`.
+
+### Fixed
+- **Extraction fallback**: `FactExtractor` caches backend load failures per session so failed remote/optional extractors fall back to `LocalFactExtractor` once instead of re-querying Hugging Face on every turn.
+
+## [1.15.0] - 2026-12-13
+### Added
+- **Scalable hub-aware multi-hop beam search**: `RetrievalManager.search` tracks visited atoms/entities across hops, skips mega-hubs (`degree > 250` unless explicitly queried), bounds per-entity fetches via `KGManager.get_associations_batch_limited()`, coalesces cold-tier batch loads per hop, and propagates hop-decayed IDF path scores.
+- **Cold-tier caching**: thread-safe LRU caches in `ColdTier` for HNSW indices (with `set_ef(256)`), epoch centroids, atom-ID-to-row-index maps (`dataset.take`), and per-epoch BM25 `KeywordIndex` instances (exact global BM25 without re-reading Parquet or loading embeddings).
+- **Near-duplicate suppression & implicit preference reranking**: deduplicates overlapping dual-ingest windows in `top_k` selection and adds implicit advice/recommendation preference boosting in `precision_rerank`.
+- **In-memory KG entity lookup**: `KGManager.get_candidate_entities()` uses a `PRAGMA data_version`-synced in-memory token index instead of SQLite `LIKE` full table scans, alongside `get_entity_degrees_batch()`.
+
+### Changed
+- **Fast `KeywordIndex`**: O(1) incremental `_avgdl`, term-frequency posting dicts (eliminating `list.count()`), `@lru_cache` stemming, and `heapq.nlargest` top-k.
+- **`HotTier.query_vector_with_scores`**: sets `ef >= max(k, 64)` and returns HNSW cosine similarities directly.
+- **`precision_rerank`**: precomputes query features once per `rerank()` call (`_PreparedQuery`) and shares `lexical_cache` with `RetrievalManager`.
+- **`LocalFactExtractor`**: filters capitalized sentence-starter stopwords and preserves multi-word proper noun phrases.
+
+### Fixed
+- **BM25/dense score contamination**: keyword hits no longer overwrite `dense_sim` with raw BM25 scores; zero-signal atoms share bottom RRF rank instead of winning arbitrary tie-breaks.
+- **`EpochDB.multi_hop()`**: preserves `atom.score` and excludes deleted atom IDs.
+- **Optional dependencies**: `pydantic` is now optional for `fact_extractor` and `router` (with dataclass fallbacks), and `tests/test_mcp_server.py` skips cleanly when `mcp` is not installed.
+
 ## [1.14.2] - 2026-11-18
 ### Fixed
 - **Hard delete physical erasure**: `compact()` now drops `deleted_atom_ids` from Parquet (including prior `compacted_*` archives); the SQL `cold_tier` view excludes hard-deleted IDs until purge completes.

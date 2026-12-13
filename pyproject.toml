@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "epochdb"
-version = "1.14.2"
+version = "1.15.1"
 description = "An agentic memory engine designed for lossless, tiered verbatim storage and multi-hop retrieval."
 readme = "README.md"
 license = "MIT"
@@ -40,8 +40,8 @@ google = ["google-genai (>=2.8.0,<3.0.0)"]
 # Auto-embedding convenience (remember / recall_text).
 embeddings = ["sentence-transformers"]
 
-# Local Hugging Face triple extraction (REBEL / T5 / …).
-extraction = ["transformers>=4.36.0", "torch"]
+# Local Hugging Face triple extraction (GLiNER / REBEL / T5 / …).
+extraction = ["transformers>=4.36.0", "torch", "gliner>=0.2.0"]
 
 # Native LangGraph checkpointer.
 langgraph = ["langgraph"]
