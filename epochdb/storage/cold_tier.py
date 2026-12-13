@@ -1,5 +1,8 @@
 import os
 import json
+import heapq
+import math
+import threading
 import uuid
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -7,10 +10,17 @@ import pyarrow.dataset as ds
 import numpy as np
 import hnswlib
 from typing import List, Optional, Dict, Any, Tuple, Set, Iterable
-from collections import OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from epochdb.core.atom import UnifiedMemoryAtom, PayloadType, MemoryType, ScalarPayload, SeriesPayload, SeriesPoint, ConstraintPayload
 from epochdb.core.units import UnitRegistry
-from epochdb.retrieval.keyword_index import KeywordIndex, atom_text, score_text_overlap
+from epochdb.retrieval.keyword_index import (
+    KeywordIndex,
+    atom_text,
+    score_text_overlap,
+    tokenize as _kw_tokenize,
+    _K1 as _BM25_K1,
+    _B as _BM25_B,
+)
 from epochdb.storage.skill_index import skill_lookup_keys
 import logging
 import time
@@ -33,16 +43,34 @@ class ColdTier:
     ):
         self.storage_dir = storage_dir
         os.makedirs(self.storage_dir, exist_ok=True)
+        self._cache_lock = threading.RLock()
         self._index_cache: OrderedDict[str, hnswlib.Index] = OrderedDict()
+        self._centroid_cache: Dict[str, np.ndarray] = {}
+        self._row_id_cache: OrderedDict[str, Tuple[float, Dict[str, int]]] = OrderedDict()
+        self._kw_cache: OrderedDict[str, Tuple[float, KeywordIndex, Dict[str, dict]]] = OrderedDict()
         self.index_cache_size = index_cache_size
         self.compression = compression
         self.compression_level = compression_level
 
-    def _get_index(self, epoch_id: str, dim: int) -> Optional[hnswlib.Index]:
-        """Fetch index from cache or load from disk."""
-        if epoch_id in self._index_cache:
-            self._index_cache.move_to_end(epoch_id)
-            return self._index_cache[epoch_id]
+    def _invalidate_epoch_caches(self, epoch_id: str) -> None:
+        with self._cache_lock:
+            self._index_cache.pop(epoch_id, None)
+            self._centroid_cache.pop(epoch_id, None)
+            self._row_id_cache.pop(epoch_id, None)
+            self._kw_cache.pop(epoch_id, None)
+
+    def _get_index(self, epoch_id: str, dim: int, min_ef: int = 256) -> Optional[hnswlib.Index]:
+        """Fetch index from cache or load from disk (thread-safe)."""
+        with self._cache_lock:
+            cached = self._index_cache.get(epoch_id)
+            if cached is not None:
+                self._index_cache.move_to_end(epoch_id)
+                if min_ef > 256:
+                    try:
+                        cached.set_ef(min_ef)
+                    except Exception:
+                        pass
+                return cached
 
         index_path = os.path.join(self.storage_dir, f"{epoch_id}.hnsw")
         if not os.path.exists(index_path):
@@ -51,13 +79,16 @@ class ColdTier:
         try:
             index = hnswlib.Index(space="cosine", dim=dim)
             index.load_index(index_path)
-            
-            # Maintain LRU size
-            if len(self._index_cache) >= self.index_cache_size:
-                self._index_cache.popitem(last=False)
-            
-            self._index_cache[epoch_id] = index
-            return index
+            index.set_ef(max(256, min_ef))
+
+            with self._cache_lock:
+                if epoch_id in self._index_cache:
+                    self._index_cache.move_to_end(epoch_id)
+                    return self._index_cache[epoch_id]
+                if len(self._index_cache) >= self.index_cache_size:
+                    self._index_cache.popitem(last=False)
+                self._index_cache[epoch_id] = index
+                return index
         except Exception as e:
             logger.error(f"Failed to load HNSW index for {epoch_id}: {e}")
             return None
@@ -175,6 +206,7 @@ class ColdTier:
             raise e
  
         # --- Persistent HNSW Index for this Epoch ---
+        self._invalidate_epoch_caches(epoch_id)
         embeddings_f32 = np.array([a.embedding for a in atoms], dtype=np.float32)
         self._build_hnsw_index(epoch_id, embeddings_f32)
         self._write_centroid(epoch_id, embeddings_f32)
@@ -220,20 +252,32 @@ class ColdTier:
             norm = float(np.linalg.norm(centroid))
             if norm > 1e-10:
                 centroid = centroid / norm
-            np.save(self._centroid_path(epoch_id), centroid.astype(np.float32))
+            centroid_f32 = centroid.astype(np.float32)
+            np.save(self._centroid_path(epoch_id), centroid_f32)
+            with self._cache_lock:
+                self._centroid_cache[epoch_id] = centroid_f32
         except Exception as e:
             logger.error(f"Failed to write centroid for {epoch_id}: {e}")
 
     def get_centroid(self, epoch_id: str) -> Optional[np.ndarray]:
         """Load or lazily backfill the epoch centroid used for cold-tier probing."""
+        with self._cache_lock:
+            cached = self._centroid_cache.get(epoch_id)
+            if cached is not None:
+                return cached
         path = self._centroid_path(epoch_id)
         if os.path.exists(path):
             try:
-                return np.load(path).astype(np.float32).reshape(-1)
+                centroid = np.load(path).astype(np.float32).reshape(-1)
+                with self._cache_lock:
+                    self._centroid_cache[epoch_id] = centroid
+                return centroid
             except Exception as e:
                 logger.error(f"Failed to load centroid for {epoch_id}: {e}")
         centroid = self._compute_centroid(epoch_id)
         if centroid is not None:
+            with self._cache_lock:
+                self._centroid_cache[epoch_id] = centroid
             try:
                 np.save(path, centroid)
             except Exception as e:
@@ -298,25 +342,20 @@ class ColdTier:
             return []
 
         # Case 1: HNSW Fast Path
-        index = self._get_index(epoch_id, len(query_emb))
+        index = self._get_index(epoch_id, len(query_emb), min_ef=max(top_k, 64))
         if index:
             try:
                 num_elements = index.element_count
                 actual_k = min(top_k, num_elements)
                 labels, distances = index.knn_query(query_emb, k=actual_k)
-                
+
                 # OPTIMIZATION: Use Parquet dataset to load only specific rows
-                import pyarrow.dataset as ds
-                import pyarrow as pa
                 dataset = ds.dataset(file_path, format="parquet")
                 indices = pa.array(labels[0].tolist(), type=pa.int64())
                 rows_table = dataset.take(indices)
                 rows = rows_table.to_pylist()
-                
-                atoms = []
-                for row in rows:
-                    atoms.append(self._row_to_atom(row))
-                return atoms
+
+                return [self._row_to_atom(row) for row in rows]
             except Exception as e:
                 logger.error(f"HNSW query failed for {epoch_id}, falling back to linear: {e}")
 
@@ -350,20 +389,49 @@ class ColdTier:
             logger.error(f"Linear fallback search failed for {epoch_id} from {file_path}: {e}")
             return []
 
+    def _get_row_id_map(self, epoch_id: str, file_path: str) -> Optional[Dict[str, int]]:
+        """Cached atom_id -> parquet row_index map for O(1) targeted row loads."""
+        try:
+            mtime = os.path.getmtime(file_path)
+        except OSError:
+            return None
+        with self._cache_lock:
+            cached = self._row_id_cache.get(epoch_id)
+            if cached is not None and cached[0] == mtime:
+                self._row_id_cache.move_to_end(epoch_id)
+                return cached[1]
+        try:
+            id_table = pq.read_table(file_path, columns=["id"])
+            id_map = {aid: idx for idx, aid in enumerate(id_table["id"].to_pylist())}
+        except Exception as e:
+            logger.error(f"Failed to read ID column for {epoch_id} from {file_path}: {e}")
+            return None
+        with self._cache_lock:
+            if len(self._row_id_cache) >= max(256, self.index_cache_size * 4):
+                self._row_id_cache.popitem(last=False)
+            self._row_id_cache[epoch_id] = (mtime, id_map)
+        return id_map
+
     def load_atom_metadata(self, epoch_id: str, atom_ids: List[str]) -> List[UnifiedMemoryAtom]:
-        """Efficiently loads specific atoms by ID from an epoch."""
+        """Efficiently loads specific atoms by ID from an epoch using row-index take."""
+        if not atom_ids:
+            return []
         file_path = os.path.join(self.storage_dir, f"{epoch_id}.parquet")
         if not os.path.exists(file_path):
             return []
-        
+
         try:
-            table = pq.read_table(file_path)
-            # Using pyarrow compute to find indices by ID
-            import pyarrow.compute as pc
-            mask = pc.is_in(table["id"], value_set=pa.array(atom_ids))
-            filtered_table = table.filter(mask)
-            
-            return [self._row_to_atom(row) for row in filtered_table.to_pylist()]
+            id_map = self._get_row_id_map(epoch_id, file_path)
+            if id_map is None:
+                return []
+            indices = [id_map[aid] for aid in atom_ids if aid in id_map]
+            if not indices:
+                return []
+            # Preserve unique row order for sequential disk reads
+            unique_indices = sorted(set(indices))
+            dataset = ds.dataset(file_path, format="parquet")
+            rows_table = dataset.take(pa.array(unique_indices, type=pa.int64()))
+            return [self._row_to_atom(row) for row in rows_table.to_pylist()]
         except Exception as e:
             logger.error(f"Failed to load atom metadata for {epoch_id} from {file_path}: {e}")
             return []
@@ -489,67 +557,151 @@ class ColdTier:
                 epochs.append(epoch_id)
         return epochs
 
+    def _get_epoch_keyword_index(
+        self, epoch_id: str
+    ) -> Optional[Tuple[KeywordIndex, Dict[str, dict]]]:
+        """Load or return cached (KeywordIndex, rows_by_id) for an epoch (no embeddings)."""
+        file_path = os.path.join(self.storage_dir, f"{epoch_id}.parquet")
+        if not os.path.exists(file_path):
+            return None
+        try:
+            mtime = os.path.getmtime(file_path)
+        except OSError:
+            return None
+
+        with self._cache_lock:
+            cached = self._kw_cache.get(epoch_id)
+            if cached is not None and cached[0] == mtime:
+                self._kw_cache.move_to_end(epoch_id)
+                return cached[1], cached[2]
+
+        try:
+            schema = pq.read_schema(file_path)
+            # Skip embedding on purpose — lexical scoring only needs text.
+            columns = [
+                "id",
+                "payload",
+                "payload_type",
+                "metadata",
+                "created_at",
+                "access_count",
+                "epoch_id",
+            ]
+            columns = [c for c in columns if c in schema.names]
+            if "memory_type" in schema.names:
+                columns.append("memory_type")
+            if "triples" in schema.names:
+                columns.append("triples")
+            table = pq.read_table(file_path, columns=columns)
+        except Exception as exc:
+            logger.error("Keyword search failed for epoch %s: %s", epoch_id, exc)
+            return None
+
+        kw_idx = KeywordIndex()
+        rows_by_id: Dict[str, dict] = {}
+        for row in table.to_pylist():
+            aid = row["id"]
+            rows_by_id[aid] = row
+            raw_payload = row.get("payload")
+            if isinstance(raw_payload, str):
+                try:
+                    decoded = json.loads(raw_payload)
+                    text = decoded if isinstance(decoded, str) else str(decoded)
+                except (json.JSONDecodeError, TypeError):
+                    text = raw_payload
+            else:
+                text = atom_text(raw_payload)
+            kw_idx.index(aid, text)
+
+        with self._cache_lock:
+            if len(self._kw_cache) >= max(256, self.index_cache_size * 4):
+                self._kw_cache.popitem(last=False)
+            self._kw_cache[epoch_id] = (mtime, kw_idx, rows_by_id)
+        return kw_idx, rows_by_id
+
     def search_keyword(
         self,
         query_text: str,
         epochs: Optional[List[str]] = None,
         top_k: int = 50,
     ) -> List[Tuple[UnifiedMemoryAtom, float]]:
-        """BM25 lexical search over probed cold epochs (payload text)."""
+        """Global BM25 lexical search over cached per-epoch cold indices (no embeddings loaded)."""
         if not query_text or not query_text.strip():
             return []
 
+        query_tokens = _kw_tokenize(query_text)
         target_epochs = epochs if epochs is not None else self.get_all_epochs()
-        # Build an ephemeral BM25 index over the probed epochs so cold recall
-        # matches Hot Tier quality instead of crude token-overlap.
-        index = KeywordIndex()
-        atoms_by_id: Dict[str, UnifiedMemoryAtom] = {}
+        if not target_epochs:
+            return []
 
+        loaded: List[Tuple[str, KeywordIndex, Dict[str, dict]]] = []
+        n_docs = 0
+        total_doc_len = 0
         for epoch_id in target_epochs:
-            file_path = os.path.join(self.storage_dir, f"{epoch_id}.parquet")
-            if not os.path.exists(file_path):
+            entry = self._get_epoch_keyword_index(epoch_id)
+            if entry is None:
                 continue
-            try:
-                schema = pq.read_schema(file_path)
-                # Skip embedding on purpose — lexical scoring only needs text.
-                columns = [
-                    "id",
-                    "payload",
-                    "payload_type",
-                    "metadata",
-                    "created_at",
-                    "access_count",
-                    "epoch_id",
-                ]
-                columns = [c for c in columns if c in schema.names]
-                if "memory_type" in schema.names:
-                    columns.append("memory_type")
-                table = pq.read_table(file_path, columns=columns)
-            except Exception as exc:
-                logger.error("Keyword search failed for epoch %s: %s", epoch_id, exc)
-                continue
+            kw_idx, rows_by_id = entry
+            n_docs += len(kw_idx)
+            total_doc_len += kw_idx._total_doc_len
+            loaded.append((epoch_id, kw_idx, rows_by_id))
 
-            for row in table.to_pylist():
-                atom = self._row_to_atom(row)
-                atom.epoch_id = epoch_id
-                atoms_by_id[atom.id] = atom
-                index.index(atom.id, atom_text(atom.payload))
+        if not loaded or n_docs == 0:
+            return []
 
-        ranked = index.search(query_text, top_k=top_k)
-        if ranked:
-            return [
-                (atoms_by_id[aid], score)
-                for aid, score in ranked
-                if aid in atoms_by_id
-            ]
+        scores: Dict[Tuple[int, str], float] = defaultdict(float)
+        if query_tokens:
+            avgdl = (total_doc_len / n_docs) if n_docs else 1.0
+            k1_1 = _BM25_K1 + 1.0
+            k1_base = _BM25_K1 * (1.0 - _BM25_B)
+            k1_b_inv_avgdl = (_BM25_K1 * _BM25_B) / (avgdl or 1.0)
+
+            for term, qtf in Counter(query_tokens).items():
+                df = 0
+                matching_eps = []
+                for ep_idx, (_, kw_idx, _) in enumerate(loaded):
+                    posting = kw_idx._postings.get(term)
+                    if posting:
+                        df += len(posting)
+                        matching_eps.append((ep_idx, kw_idx, posting))
+                if not df:
+                    continue
+                idf_scaled = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) * k1_1 * qtf
+                for ep_idx, kw_idx, posting in matching_eps:
+                    doc_lengths = kw_idx._doc_lengths
+                    for aid, tf in posting.items():
+                        denom = tf + k1_base + k1_b_inv_avgdl * doc_lengths[aid]
+                        scores[(ep_idx, aid)] += (idf_scaled * tf) / denom
+
+        if scores:
+            if len(scores) <= top_k:
+                ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+            else:
+                ranked = heapq.nlargest(top_k, scores.items(), key=lambda item: item[1])
+            results: List[Tuple[UnifiedMemoryAtom, float]] = []
+            seen_ids: Set[str] = set()
+            for (ep_idx, aid), score in ranked:
+                if aid in seen_ids:
+                    continue
+                seen_ids.add(aid)
+                epoch_id, _, rows_by_id = loaded[ep_idx]
+                row = rows_by_id.get(aid)
+                if row is not None:
+                    atom = self._row_to_atom(row)
+                    atom.epoch_id = epoch_id
+                    results.append((atom, score))
+            return results
 
         # Extremely small corpora: fall back to overlap so we never return empty
         # when a token match exists.
         hits: List[Tuple[UnifiedMemoryAtom, float]] = []
-        for atom in atoms_by_id.values():
-            score = score_text_overlap(query_text, atom_text(atom.payload))
-            if score > 0:
-                hits.append((atom, score))
+        for epoch_id, _, rows_by_id in loaded:
+            for row in rows_by_id.values():
+                atom = self._row_to_atom(row)
+                atom.epoch_id = epoch_id
+                score = score_text_overlap(query_text, atom_text(atom.payload))
+                if score > 0:
+                    hits.append((atom, score))
         hits.sort(key=lambda item: item[1], reverse=True)
         return hits[:top_k]
 
@@ -726,8 +878,12 @@ class ColdTier:
         # Clean up old files (never the newly written archive)
         self._cleanup_epochs([e for e in epochs if e != compacted_epoch_id])
 
-        # Clear local cache
-        self._index_cache.clear()
+        # Clear local caches
+        with self._cache_lock:
+            self._index_cache.clear()
+            self._centroid_cache.clear()
+            self._row_id_cache.clear()
+            self._kw_cache.clear()
 
         logger.info(f"Compaction completed. Consolidated into {compacted_epoch_id}.")
         return compacted_epoch_id
@@ -735,6 +891,7 @@ class ColdTier:
     def _cleanup_epochs(self, epochs: List[str]):
         """Delete Parquet and HNSW files for given epochs."""
         for epoch in epochs:
+            self._invalidate_epoch_caches(epoch)
             for ext in (".parquet", ".hnsw", ".centroid.npy"):
                 p = os.path.join(self.storage_dir, f"{epoch}{ext}")
                 if os.path.exists(p):

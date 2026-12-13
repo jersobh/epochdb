@@ -171,36 +171,97 @@ def _time_number_alignment(query: str, doc: str) -> float:
     return score
 
 
-def _proper_noun_overlap(query: str, doc: str) -> float:
-    """Capitalized / brand-like tokens from the query present in the doc."""
-    props = []
-    for raw in re.findall(r"\b[A-Z][A-Za-z0-9+'’.-]{1,}\b", query or ""):
-        w = raw.lower().strip(".'")
-        if w not in _STOP and len(w) > 2:
-            props.append(w)
-    if not props:
+_PROP_RE = re.compile(r"\b[A-Z][A-Za-z0-9+'’.-]{1,}\b")
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+|(?=\b(?:User|Assistant)\s*:)")
+
+
+class _PreparedQuery:
+    """Precomputed query features reused across all candidate documents and sentences."""
+
+    __slots__ = (
+        "raw",
+        "content_toks",
+        "content_set",
+        "ngrams",
+        "times",
+        "nums",
+        "props",
+        "pref_weight",
+    )
+
+    def __init__(self, query: str) -> None:
+        self.raw = query or ""
+        q_tok = content_tokens(self.raw)
+        self.content_toks = q_tok
+        self.content_set = set(q_tok)
+
+        ngrams: List[str] = []
+        if len(q_tok) >= 2:
+            for n in (3, 2):
+                for i in range(len(q_tok) - n + 1):
+                    ngrams.append(" ".join(q_tok[i : i + n]))
+        self.ngrams = ngrams
+
+        self.times = {
+            m.group(0).lower().replace(" ", "") for m in _TIME_RE.finditer(self.raw)
+        }
+        self.nums = set(_NUM_RE.findall(self.raw))
+
+        props: List[str] = []
+        for raw in _PROP_RE.findall(self.raw):
+            w = raw.lower().strip(".'")
+            if w not in _STOP and len(w) > 2:
+                stemmed = _kw_tokenize(w)
+                props.append(stemmed[0] if stemmed else w)
+        self.props = props
+        if _PREF_Q.search(self.raw):
+            self.pref_weight = 0.35
+        elif _IMPLICIT_PREF_Q.search(self.raw):
+            self.pref_weight = 0.14
+        else:
+            self.pref_weight = 0.0
+
+
+def _lexical_once_prepared(pq: _PreparedQuery, document: str) -> float:
+    d_raw_toks = tokenize(document)
+    if not d_raw_toks:
         return 0.0
-    d = set(tokenize(doc))
-    return sum(1 for p in props if p in d) / len(props)
+    d_raw_set = set(d_raw_toks)
+    d_content_set = {t for t in d_raw_set if t not in _STOP and len(t) > 2}
 
+    q_tok = pq.content_toks
+    if q_tok:
+        inter = len(pq.content_set & d_content_set)
+        cov = inter / len(q_tok)
+        union = len(pq.content_set | d_content_set)
+        jac = (inter / union) if (inter and union) else 0.0
+    else:
+        cov = 0.0
+        jac = 0.0
 
-def _sentence_max_lexical(query: str, document: str) -> float:
-    """Score each sentence / dialogue turn; take the max (anti-dilution)."""
-    parts = re.split(r"(?<=[.!?])\s+|\n+|(?=\b(?:User|Assistant)\s*:)", document or "")
-    parts = [p.strip() for p in parts if p and len(p.strip()) > 5]
-    if not parts:
-        parts = [document or ""]
-    return max(_lexical_once(query, p) for p in parts)
+    if pq.ngrams:
+        d_str = " ".join(d_raw_toks)
+        phrase = sum(1 for g in pq.ngrams if g in d_str) / len(pq.ngrams)
+    else:
+        phrase = 0.0
 
+    tn = 0.0
+    if pq.times:
+        d_times = {
+            m.group(0).lower().replace(" ", "") for m in _TIME_RE.finditer(document)
+        }
+        if d_times:
+            tn += 0.6 * (len(pq.times & d_times) / len(pq.times))
+    if pq.nums:
+        d_nums = set(_NUM_RE.findall(document))
+        if d_nums:
+            tn += 0.4 * (len(pq.nums & d_nums) / len(pq.nums))
 
-def _lexical_once(query: str, document: str) -> float:
-    q_tok = content_tokens(query)
-    d_tok = content_tokens(document)
-    cov = _coverage(q_tok, d_tok)
-    jac = _jaccard(q_tok, d_tok)
-    phrase = _phrase_hits(query, document)
-    tn = _time_number_alignment(query, document)
-    prop = _proper_noun_overlap(query, document)
+    if pq.props:
+        prop = sum(1 for p in pq.props if p in d_raw_set) / len(pq.props)
+    else:
+        prop = 0.0
+
     return (
         0.30 * cov
         + 0.15 * jac
@@ -208,6 +269,19 @@ def _lexical_once(query: str, document: str) -> float:
         + 0.20 * tn
         + 0.25 * prop
     )
+
+
+def _sentence_max_lexical_prepared(pq: _PreparedQuery, document: str) -> float:
+    """Score each sentence / dialogue turn; take the max (anti-dilution)."""
+    parts = [p.strip() for p in _SENT_SPLIT_RE.split(document or "") if p and len(p.strip()) > 5]
+    if not parts:
+        parts = [document or ""]
+    best = 0.0
+    for p in parts:
+        val = _lexical_once_prepared(pq, p)
+        if val > best:
+            best = val
+    return best
 
 
 def lexical_precision(query: str, document: str) -> float:
@@ -220,16 +294,22 @@ def lexical_precision(query: str, document: str) -> float:
     """
     if not query or not document:
         return 0.0
-    return _sentence_max_lexical(query, document)
+    return _sentence_max_lexical_prepared(_PreparedQuery(query), document)
 
 
 _PREF_Q = re.compile(
     r"\b(prefer|preference|mention(?:ed)?|said|told|remind|favorite|favourite)\b",
     re.I,
 )
+_IMPLICIT_PREF_Q = re.compile(
+    r"\b(how should i|what .* should|recommend|suggest|advise|interested in|"
+    r"looking to|about to|best way|how can i|help me|structure|approach|strategy)\b",
+    re.I,
+)
 _PREF_D = re.compile(
-    r"\b(i (?:prefer|like|love|hate|find|always|usually|switched|chose)|"
-    r"my (?:preference|favorite|favourite))\b",
+    r"\b(i (?:prefer|like|love|hate|find|always|usually|switched|chose|"
+    r"work best|tend to|don't like|dislike|avoid|thrive)|"
+    r"works best for me|my (?:preference|favorite|favourite|workflow|style))\b",
     re.I,
 )
 
@@ -283,6 +363,8 @@ def rerank(
     query: str,
     candidates: Sequence[Tuple[object, float, float, int, float]],
     top_k: int,
+    *,
+    lexical_cache: Optional[dict] = None,
 ) -> List[Tuple[object, float]]:
     """
     ``candidates``: (atom, dense_sim, bm25, entity_overlap, rrf_prior)
@@ -295,13 +377,21 @@ def rerank(
         ordered = sorted(candidates, key=lambda x: x[4], reverse=True)
         return [(a, float(p)) for a, _, _, _, p in ordered[:top_k]]
 
+    pq = _PreparedQuery(query)
     bm25_max = max((c[2] for c in candidates), default=0.0)
     rrf_max = max((c[4] for c in candidates), default=0.0) or 1.0
 
     scored: List[Tuple[object, float]] = []
     for atom, dense_sim, bm25, ent_ov, rrf_prior in candidates:
+        aid = getattr(atom, "id", id(atom))
         payload = str(getattr(atom, "payload", atom))
-        lex = lexical_precision(query, payload)
+        if lexical_cache is not None and aid in lexical_cache:
+            lex = lexical_cache[aid]
+        else:
+            lex = _sentence_max_lexical_prepared(pq, payload)
+            if lexical_cache is not None:
+                lexical_cache[aid] = lex
+        auto_b = (pq.pref_weight if _PREF_D.search(payload) else 0.0) if pq.pref_weight > 0.0 else 0.0
         score = fuse_precision(
             dense_sim=dense_sim,
             bm25=bm25,
@@ -310,7 +400,7 @@ def rerank(
             lexical=lex,
             rrf_prior=rrf_prior,
             rrf_max=rrf_max,
-            auto_boost=autobiographical_boost(query, payload),
+            auto_boost=auto_b,
         )
         scored.append((atom, score))
 
@@ -320,7 +410,6 @@ def rerank(
     # evidence, even when dense neighbors outrank them in RRF.
     bm25_order = sorted(candidates, key=lambda x: x[2], reverse=True)
     elite_n = min(2, top_k // 2 + 1, len(bm25_order))
-    elite_ids = {id(c[0]) for c in bm25_order[:elite_n]}
     merged: List[Tuple[object, float]] = []
     seen = set()
     score_map = {id(a): s for a, s in scored}

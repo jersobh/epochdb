@@ -1,6 +1,8 @@
 import os
 import shutil
 import pytest
+
+pytest.importorskip("mcp", reason="mcp not installed (pip install epochdb[mcp])")
 from epochdb.mcp_server import mcp
 
 @pytest.fixture(autouse=True)
