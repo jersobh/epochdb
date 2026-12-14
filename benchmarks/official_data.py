@@ -99,7 +99,12 @@ def load_json(path: Path) -> Any:
         return json.load(f)
 
 
-def iter_locomo_cases(path: Path = LOCOMO_PATH, *, seed: Optional[int] = None):
+def iter_locomo_cases(
+    path: Path = LOCOMO_PATH,
+    *,
+    seed: Optional[int] = None,
+    include_adversarial: bool = False,
+):
     """Yield (sample_id, turns, qa_items) for each conversation."""
     data = list(load_json(path))
     rng = random.Random(seed) if seed is not None else None
@@ -139,7 +144,9 @@ def iter_locomo_cases(path: Path = LOCOMO_PATH, *, seed: Optional[int] = None):
         }
         qa = []
         for q in sample.get("qa") or []:
-            if q.get("answer") is None or str(q.get("answer")).strip() == "":
+            ans = q.get("answer")
+            is_adv = ans is None or str(ans).strip() == "" or q.get("category") == 5
+            if is_adv and not include_adversarial:
                 continue
             evid_ids = q.get("evidence") or []
             evidence_texts = [
@@ -147,6 +154,7 @@ def iter_locomo_cases(path: Path = LOCOMO_PATH, *, seed: Optional[int] = None):
             ]
             enriched = dict(q)
             enriched["evidence_texts"] = evidence_texts
+            enriched["is_adversarial"] = is_adv
             qa.append(enriched)
         if rng is not None:
             rng.shuffle(qa)

@@ -167,13 +167,46 @@ DM = "\033[2m"
 
 class LocalEmbedder:
     def __init__(self, client=None):
+        import torch
         from sentence_transformers import SentenceTransformer
-        self.model = SentenceTransformer(EMBED_MODEL)
+
+        model_kwargs = {"torch_dtype": torch.float16} if torch.cuda.is_available() else {}
+        self.model = SentenceTransformer(EMBED_MODEL, model_kwargs=model_kwargs)
+        self._cache: dict = {}
         self._calls = 0
 
     def encode(self, text: str) -> np.ndarray:
         self._calls += 1
-        return self.model.encode(text, normalize_embeddings=True).astype(np.float32)
+        vec = self._cache.get(text)
+        if vec is not None:
+            return vec
+        vec = self.model.encode(
+            text, normalize_embeddings=True, show_progress_bar=False
+        ).astype(np.float32)
+        if len(self._cache) < 250_000:
+            self._cache[text] = vec
+        return vec
+
+    def encode_batch(self, texts: list, batch_size: int = 32) -> list:
+        self._calls += len(texts)
+        missing = list(dict.fromkeys(t for t in texts if t not in self._cache))
+        if missing:
+            vecs = self.model.encode(
+                missing,
+                batch_size=batch_size,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            for t, v in zip(missing, vecs):
+                arr = np.asarray(v, dtype=np.float32)
+                if len(self._cache) < 250_000:
+                    self._cache[t] = arr
+        return [
+            self._cache[t]
+            if t in self._cache
+            else self.model.encode(t, normalize_embeddings=True, show_progress_bar=False).astype(np.float32)
+            for t in texts
+        ]
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -314,6 +347,12 @@ def main():
         help="Use official LoCoMo / ConvoMem / LongMemEval corpora from benchmarks/data/",
     )
     parser.add_argument(
+        "--full-official",
+        action="store_true",
+        help="Run standardized full official parameters: LoCoMo 1,986 QA (1,542 ans + 444 adv), "
+        "LongMemEval-S 500 QA, NIAH 15×15=225 trials (120K tok), ConvoMem (uncapped unless --limit)",
+    )
+    parser.add_argument(
         "--longmem-variant",
         choices=["s", "m"],
         default="s",
@@ -323,7 +362,7 @@ def main():
         "--limit",
         type=int,
         default=None,
-        help="Cap official LongMemEval questions / ConvoMem cases (default: 50 / 200)",
+        help="Cap official LongMemEval questions / ConvoMem cases (default: 50 / 200; uncapped under --full-official)",
     )
     parser.add_argument(
         "--extraction-model",
@@ -344,6 +383,9 @@ def main():
         print(f"{RD}Error: GEMINI_API_KEY not set (checked .env and environment).{R}")
         sys.exit(1)
 
+    if args.full_official:
+        args.official = True
+
     extraction_model = args.extraction_model
     niah_noise = args.niah_noise
     longmem_extra = args.longmem_extra_sessions
@@ -355,7 +397,9 @@ def main():
             longmem_extra = 496
 
     mode_str = "Async" if args.async_mode else "Sync"
-    if args.official:
+    if args.full_official:
+        scale_str = "FULL"
+    elif args.official:
         scale_str = "OFFL"
     elif args.huge or niah_noise or longmem_extra:
         scale_str = "HUGE"
@@ -369,11 +413,16 @@ def main():
     print(f"  Extraction: {BD}{extraction_model}{R}")
     print(f"  Seed:       {BD}{args.seed}{R}")
     if args.official:
-        lm_limit = args.limit if args.limit is not None else 50
-        cv_limit = args.limit if args.limit is not None else 200
+        if args.full_official:
+            lm_limit = args.limit
+            cv_limit = args.limit
+        else:
+            lm_limit = args.limit if args.limit is not None else 50
+            cv_limit = args.limit if args.limit is not None else 200
         print(
-            f"  Official:   LoCoMo-10 · ConvoMem(limit={cv_limit}) · "
-            f"LongMemEval_{args.longmem_variant.upper()}(limit={lm_limit}) · NIAH"
+            f"  Official:   LoCoMo-10 · ConvoMem(limit={cv_limit or 'ALL'}) · "
+            f"LongMemEval_{args.longmem_variant.upper()}(limit={lm_limit or 'ALL'}) · "
+            f"NIAH({'15x15 120K' if args.full_official else 'std'})"
         )
         print(
             "  Metric note: retrieval recall (answer/evidence in top-k), "
@@ -398,16 +447,19 @@ def main():
     t_start  = time.perf_counter()
     results  = {}
 
-    lm_limit = args.limit if args.limit is not None else 50
-    cv_limit = args.limit if args.limit is not None else 200
+    if not args.official:
+        lm_limit = args.limit if args.limit is not None else 50
+        cv_limit = args.limit if args.limit is not None else 200
 
     # ── LoCoMo ──────────────────────────────────────────────────────────────
-    hr("1 / 3 — LoCoMo (Multi-Hop Relational Reasoning)")
+    hr("1 / 4 — LoCoMo (Multi-Hop Relational Reasoning)")
     if os.path.exists(STORAGE_DIR): shutil.rmtree(STORAGE_DIR)
     db = init_db(STORAGE_DIR, DIM, args.async_mode, extraction_model=extraction_model)
     t0 = time.perf_counter()
     if args.official:
-        results["locomo"] = locomo.run_official(db, embedder, seed=args.seed)
+        results["locomo"] = locomo.run_official(
+            db, embedder, seed=args.seed, include_adversarial=args.full_official
+        )
     else:
         results["locomo"] = locomo.run(db, embedder)
     lo = results["locomo"]
@@ -475,7 +527,10 @@ def main():
     if os.path.exists(STORAGE_DIR): shutil.rmtree(STORAGE_DIR)
     db = init_db(STORAGE_DIR, DIM, args.async_mode, extraction_model=extraction_model)
     t0 = time.perf_counter()
-    results["needle"] = needle.run(db, embedder, noise_count=niah_noise)
+    if args.full_official:
+        results["needle"] = needle.run_official_grid(db, embedder)
+    else:
+        results["needle"] = needle.run(db, embedder, noise_count=niah_noise)
     nd = results["needle"]
     print(f"\n  precision@3:  {BD}{nd['precision_at_3']:.3f}{R}  "
           f"({nd['signal_hits']}/{nd['total_signal']} signal hits, "

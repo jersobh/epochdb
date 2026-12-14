@@ -31,6 +31,15 @@ logger = logging.getLogger(__name__)
 _FILTER_OPS = frozenset({"$eq", "$ne", "$in", "$nin", "$gt", "$gte", "$lt", "$lte"})
 _ORDERED_FILTER_OPS = frozenset({"$gt", "$gte", "$lt", "$lte"})
 _COLLECTION_FILTER_OPS = frozenset({"$in", "$nin"})
+# Ontology/typing edges annotate entity types ("BMW is_a company") rather than
+# forming relational bridges between unrelated entities.
+_TYPING_PREDICATES = frozenset({"is_a", "instance_of", "type_of", "has_type", "rdf:type"})
+_GENERIC_TYPE_LABELS = frozenset(
+    {
+        "person", "organization", "company", "location", "product", "concept",
+        "event", "role", "technology", "topic", "entity", "object", "thing",
+    }
+)
 
 
 def _validate_filters(filters: Optional[Dict[str, Any]]) -> None:
@@ -251,10 +260,17 @@ class RetrievalManager:
             if score <= min_score:
                 continue
             for s, p, o in atom.triples:
-                if s and s not in query_entities and s not in seen_cands:
+                p_l = str(p).lower()
+                if s and s not in query_entities and s not in seen_cands and str(s).lower() not in _GENERIC_TYPE_LABELS:
                     seen_cands.add(s)
                     candidate_ents.append(s)
-                if o and o not in query_entities and o not in seen_cands:
+                if (
+                    o
+                    and p_l not in _TYPING_PREDICATES
+                    and o not in query_entities
+                    and o not in seen_cands
+                    and str(o).lower() not in _GENERIC_TYPE_LABELS
+                ):
                     seen_cands.add(o)
                     candidate_ents.append(o)
         if not candidate_ents:
@@ -473,6 +489,7 @@ class RetrievalManager:
                 if q_idx == 0 and hits:
                     full_query_hot_top2 = {aid for aid, _ in hits[:2]}
                 peak = hits[0][1] if hits else 0.0
+                norm_denom = max(peak, 2.5)
                 winner_picked = False
                 for atom_id, score in hits:
                     atom = self.hot_tier.atoms.get(atom_id)
@@ -480,12 +497,13 @@ class RetrievalManager:
                         continue
                     if (
                         not winner_picked
+                        and peak >= 1.0
                         and atom_id not in facet_winners
                         and self._is_search_eligible(atom, filters)
                     ):
                         facet_winners.append(atom_id)
                         winner_picked = True
-                    norm = float(score) / peak if peak > 1e-9 else 0.0
+                    norm = float(score) / norm_denom if norm_denom > 1e-9 else 0.0
                     if norm > keyword_scores.get(atom_id, 0.0):
                         keyword_scores[atom_id] = norm
                     if atom_id not in candidates:
@@ -525,16 +543,18 @@ class RetrievalManager:
                     q_part, epochs=kw_epochs, top_k=max(cand_k, 64)
                 )
                 peak = hits[0][1] if hits else 0.0
+                norm_denom = max(peak, 2.5)
                 winner_picked = False
                 for atom, score in hits:
                     if (
                         not winner_picked
+                        and peak >= 1.0
                         and atom.id not in facet_winners
                         and self._is_search_eligible(atom, filters)
                     ):
                         facet_winners.append(atom.id)
                         winner_picked = True
-                    norm = float(score) / peak if peak > 1e-9 else 0.0
+                    norm = float(score) / norm_denom if norm_denom > 1e-9 else 0.0
                     if norm > keyword_scores.get(atom.id, 0.0):
                         keyword_scores[atom.id] = norm
                     if atom.id not in candidates:
@@ -599,10 +619,20 @@ class RetrievalManager:
                         continue
                     atom = atom_data[0]
                     ents: Set[str] = set()
-                    for subj, _, obj in atom.triples:
-                        if subj and subj not in visited_entities:
+                    for subj, pred, obj in atom.triples:
+                        p_l = str(pred).lower()
+                        if (
+                            subj
+                            and subj not in visited_entities
+                            and (str(subj).lower() not in _GENERIC_TYPE_LABELS or subj in original_query_entities)
+                        ):
                             ents.add(subj)
-                        if obj and obj not in visited_entities:
+                        if (
+                            obj
+                            and p_l not in _TYPING_PREDICATES
+                            and obj not in visited_entities
+                            and (str(obj).lower() not in _GENERIC_TYPE_LABELS or obj in original_query_entities)
+                        ):
                             ents.add(obj)
                     if ents:
                         atom_entities_map[a_id] = ents
@@ -1048,10 +1078,13 @@ class RetrievalManager:
                 lex = lex_cache.get(eid)
                 if lex is None:
                     lex = lexical_precision(focused, str(atom.payload))
-                if dens < dens_floor * 0.85 and lex < 0.18:
+                if lex < 0.18 and dens < max(dens_floor * 0.85, 0.45):
                     continue
                 is_dup, txt_l, toks = _is_near_duplicate(atom)
-                sc = float(score_by_id.get(eid, 1.0)) + 0.75
+                # Scale pin bonus by lexical relevance so weak/stopword-only hits
+                # on one shard cannot outscore real evidence on another shard.
+                pin_bonus = 0.75 if lex >= 0.25 else (0.35 if lex >= 0.12 else 0.10)
+                sc = float(score_by_id.get(eid, 1.0)) + pin_bonus
                 seen.add(eid)
                 if is_dup:
                     deferred.append((atom, sc))

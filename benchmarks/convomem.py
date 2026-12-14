@@ -16,6 +16,7 @@ import logging
 from typing import Dict, List, Tuple
 
 from benchmarks.extract_helpers import (
+    batch_encode,
     evidence_hit,
     extract_triples,
     reset_case_state,
@@ -157,14 +158,15 @@ def run_official(
     for i, case in enumerate(cases, 1):
         reset_case_state(db)
         turns = case["turns"]
+        to_add: List[str] = []
         for j, turn in enumerate(turns):
-            triples = extract_triples(db, turn)
-            db.add_memory(turn, embedder.encode(turn), triples=triples)
+            to_add.append(turn)
             if j > 0:
-                window = f"{turns[j - 1]} {turn}"
-                db.add_memory(
-                    window, embedder.encode(window), triples=extract_triples(db, window)
-                )
+                to_add.append(f"{turns[j - 1]} {turn}")
+        embs = batch_encode(embedder, to_add + [case["question"]])
+        q_emb = embs[-1]
+        for text, emb in zip(to_add, embs[:-1]):
+            db.add_memory(text, emb, triples=extract_triples(db, text))
 
         entities = []
         if hasattr(db, "extract_entities"):
@@ -175,7 +177,6 @@ def run_official(
         for e in surface_query_entities(case["question"]):
             if e not in entities:
                 entities.append(e)
-        q_emb = embedder.encode(case["question"])
         results = db.recall(
             q_emb,
             top_k=top_k,

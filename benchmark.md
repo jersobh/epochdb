@@ -1869,3 +1869,60 @@ No new completed full-suite LongMemEval+NIAH numbers under the v1.14 precision s
 | NIAH | precision@3 | `1.000` | last completed full suite |
 
 > Do **not** advertise a synthetic “1.000 on all four” — that only holds on tiny built-in smoke conversations, not official datasets.
+
+---
+
+## Named Benchmark Suite — 2026-12-13 (v1.15 scalable multi-hop + cold-tier caching)
+
+> Embeddings: `jersobh/epochdb-embed` (384D)  
+> Extraction: `local`  ·  Seed: `42`  
+> Engine: EpochDB **1.15.x** — hub-aware IDF beam search · cached cold-tier BM25/HNSW/row-index · BM25/dense score isolation · near-duplicate suppression · implicit preference rerank  
+> Data: `official:locomo10` / `official:Salesforce/ConvoMem` / `official:longmemeval_s_cleaned`
+
+### Summary (measured retrieval recall & search latency)
+
+| Benchmark | Metric | Baseline (v1.14.2) | v1.15 | Search Latency (mean / p95) |
+|---|---|---:|---:|---:|
+| **LoCoMo-10** (`n=400`) | recall@10 | `0.800` (320/400) | **`0.945` (378/400)** | **`62.9 ms` / `80.5 ms`** *(4.3× faster vs 271.2 ms)* |
+| **ConvoMem** (`n=50`) | recall@5 | `0.780` (39/50) | **`0.900` (45/50)** | **`18.0 ms` / `31.0 ms`** *(4.0× faster vs 72.5 ms)* |
+| **ConvoMem** (`n=50`) | recall@10 / @20 | `0.860` / `1.000` | **`0.960` / `1.000`** | — |
+| **LongMemEval_S** (`n=20`) | recall@10 | `0.860` *(v1.14 suite)* | **`1.000` (20/20)** | — |
+| **NIAH** (`noise=500`) | precision@3 | `1.000` (3/3) | **`1.000` (3/3)** | **`2.3 ms`** |
+
+---
+
+## Standardized Official Benchmark Suite — 2026-12-14 (v1.15.1)
+
+> Embeddings: `jersobh/epochdb-embed` (384D, FP16 batched)  
+> Extraction: `local`  ·  Seed: `42`  
+> Engine: EpochDB **1.15.1**  
+> Data: `official:locomo10` (full 10 convs / 5,882 turns / 1,986 QA) · `official:Salesforce/ConvoMem` (n=500) · `official:longmemeval_s_cleaned` (n=304) · `official:niah_15x15_120k` (225 trials)
+
+### LoCoMo-10 — Full Official (10 conversations · 5,882 turns · 1,986 QA)
+
+**Answerable recall@10**: **`0.941`** (`1,449 / 1,540`)  ·  **Search latency**: `72.2 ms` mean · `68.5 ms` p50 · `101.7 ms` p95
+
+| Conversation | Hits | Recall@10 |
+|---|---:|---:|
+| conv-48 | 182/191 | 0.953 |
+| conv-42 | 188/199 | 0.945 |
+| conv-41 | 141/152 | 0.928 |
+| conv-49 | 143/156 | 0.917 |
+| conv-44 | 110/123 | 0.894 |
+| conv-47 | 137/150 | 0.913 |
+| conv-50 | 154/158 | 0.975 |
+| conv-43 | 172/178 | 0.966 |
+| conv-26 | 143/152 | 0.941 |
+| conv-30 | 79/81 | 0.975 |
+
+### NIAH — Full Inspect Evals Grid (15 context lengths × 15 positions = 225 trials, 8K–120K tokens)
+
+**Recall@5**: **`1.000`** (`225 / 225`, 15/15 at every context length from 8,000 to 120,000 tokens)  ·  **Search latency**: `19.8 ms` p50 · `70.7 ms` mean
+
+### ConvoMem — Official Salesforce Slice (`n=500`)
+
+**Recall@5**: **`0.898`** (`449 / 500`)  ·  **Search latency**: `19.4 ms` mean · `19.8 ms` p50 · `32.9 ms` p95
+
+### LongMemEval-S — Official (`n=304` of 500, stopped early by user)
+
+**Recall@10**: **`0.993`** (`302 / 304`, ~48 sessions / ~115K tokens per question)

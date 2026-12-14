@@ -16,6 +16,7 @@ import logging
 from typing import Dict, List, Tuple
 
 from benchmarks.extract_helpers import (
+    batch_encode,
     evidence_hit,
     extract_triples,
     reset_case_state,
@@ -202,10 +203,15 @@ def run_official(
 
         # Checkpoint mid-stream to bound Hot Tier; leave the tail warm for recall.
         turns = case["turns"]
-        for i, turn in enumerate(turns, 1):
-            chunk = " ".join(turns[max(0, i - window) : i])
+        chunks = [
+            " ".join(turns[max(0, i - window) : i])
+            for i in range(1, len(turns) + 1)
+        ]
+        embs = batch_encode(embedder, chunks + [case["question"]])
+        q_emb = embs[-1]
+        for i, (chunk, emb) in enumerate(zip(chunks, embs[:-1]), 1):
             triples = extract_triples(db, chunk)
-            db.add_memory(chunk, embedder.encode(chunk), triples=triples)
+            db.add_memory(chunk, emb, triples=triples)
             if i % 40 == 0 and i < len(turns):
                 db.force_checkpoint()
         total_sessions += case["n_sessions"]
@@ -219,7 +225,6 @@ def run_official(
         for e in surface_query_entities(case["question"]):
             if e not in entities:
                 entities.append(e)
-        q_emb = embedder.encode(case["question"])
         results = db.recall(
             q_emb,
             top_k=top_k,

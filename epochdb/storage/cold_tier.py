@@ -17,7 +17,7 @@ from epochdb.retrieval.keyword_index import (
     KeywordIndex,
     atom_text,
     score_text_overlap,
-    tokenize as _kw_tokenize,
+    tokenize_query_weighted as _kw_tokenize_query_weighted,
     _K1 as _BM25_K1,
     _B as _BM25_B,
 )
@@ -629,7 +629,7 @@ class ColdTier:
         if not query_text or not query_text.strip():
             return []
 
-        query_tokens = _kw_tokenize(query_text)
+        term_weights, substantive = _kw_tokenize_query_weighted(query_text)
         target_epochs = epochs if epochs is not None else self.get_all_epochs()
         if not target_epochs:
             return []
@@ -650,13 +650,14 @@ class ColdTier:
             return []
 
         scores: Dict[Tuple[int, str], float] = defaultdict(float)
-        if query_tokens:
+        matched_substantive: Set[Tuple[int, str]] = set()
+        if term_weights:
             avgdl = (total_doc_len / n_docs) if n_docs else 1.0
             k1_1 = _BM25_K1 + 1.0
             k1_base = _BM25_K1 * (1.0 - _BM25_B)
             k1_b_inv_avgdl = (_BM25_K1 * _BM25_B) / (avgdl or 1.0)
 
-            for term, qtf in Counter(query_tokens).items():
+            for term, q_weight in term_weights.items():
                 df = 0
                 matching_eps = []
                 for ep_idx, (_, kw_idx, _) in enumerate(loaded):
@@ -666,12 +667,23 @@ class ColdTier:
                         matching_eps.append((ep_idx, kw_idx, posting))
                 if not df:
                     continue
-                idf_scaled = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) * k1_1 * qtf
+                if n_docs >= 6 and (df / n_docs) > 0.70 and term not in substantive:
+                    continue
+                idf_scaled = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) * k1_1 * q_weight
+                is_sub = term in substantive
                 for ep_idx, kw_idx, posting in matching_eps:
                     doc_lengths = kw_idx._doc_lengths
                     for aid, tf in posting.items():
                         denom = tf + k1_base + k1_b_inv_avgdl * doc_lengths[aid]
-                        scores[(ep_idx, aid)] += (idf_scaled * tf) / denom
+                        key = (ep_idx, aid)
+                        scores[key] += (idf_scaled * tf) / denom
+                        if is_sub:
+                            matched_substantive.add(key)
+
+        if matched_substantive:
+            scores = {k: sc for k, sc in scores.items() if k in matched_substantive}
+        elif substantive and len(term_weights) > 1:
+            scores.clear()
 
         if scores:
             if len(scores) <= top_k:

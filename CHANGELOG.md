@@ -6,6 +6,13 @@
 
 All notable changes to EpochDB will be documented in this file.
 
+## [1.15.2] - 2026-12-14
+### Changed
+- **Language-agnostic BM25 query weighting & diacritic folding**: replaced hardcoded English stopword filtering in `KeywordIndex` and `ColdTier.search_keyword()` with Unicode NFKD accent folding, surface-form specificity weighting (proper nouns, acronyms, numbers, token length), corpus document-frequency damping (`df / n_docs > 0.70`), and a substantive-match gate so multilingual queries (EN, PT, DE, ES, FR, etc.) reject function-word-only matches.
+
+### Fixed
+- **Ontology hub & low-signal BM25 false positives**: blocked generic typing predicates (`is_a`, `instance_of`, `type_of`, `has_type`, `rdf:type`) and generic type labels (`company`, `person`, `organization`, etc.) from multi-hop expansion and bootstrapping; calibrated BM25 normalization floor (`max(peak, 2.5)`), `facet_winners` peak threshold (`>= 1.0`), and lexical-scaled pin bonus so unrelated skills/shards cannot outrank factual evidence.
+
 ## [1.15.1] - 2026-12-13
 ### Added
 - **Native GLiNER extraction support**: `HuggingFaceFactExtractor` now natively detects and loads `gliner_uni_encoder_span` checkpoints (such as `jersobh/epochdb-extractor`) via `gliner.GLiNER`, with in-process shared model caching (`_SHARED_HF_MODELS`) and on-disk caching.
