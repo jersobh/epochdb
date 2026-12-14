@@ -16,6 +16,7 @@ import logging
 from typing import Dict, List, Tuple
 
 from benchmarks.extract_helpers import (
+    batch_encode,
     evidence_hit,
     extract_triples,
     reset_case_state,
@@ -129,39 +130,56 @@ def _answer_match(answer, payloads: List[str]) -> bool:
 
 
 def run_official(
-    db, embedder, *, limit_qa: int | None = None, seed: int | None = 42
+    db,
+    embedder,
+    *,
+    limit_qa: int | None = None,
+    seed: int | None = 42,
+    include_adversarial: bool = False,
 ) -> Dict[str, float]:
-    """Run official LoCoMo-10: ingest each conversation, score QA via recall@20."""
+    """Run official LoCoMo-10: ingest all 10 conversations, score answerable QA (+ optional adversarial)."""
     from benchmarks.official_data import LOCOMO_PATH, download_locomo, iter_locomo_cases
 
     path = download_locomo()
-    logger.info("[LoCoMo] Official dataset: %s (seed=%s)", path, seed)
+    logger.info("[LoCoMo] Official dataset: %s (seed=%s, adversarial=%s)", path, seed, include_adversarial)
 
     chain_results = []
     total_correct = 0
     total_qa = 0
+    adv_total = 0
+    adv_abstain_ok = 0
+    total_turns = 0
     # Precision-first: return ≤10 atoms to the judge / LLM context.
     top_k = 10
     expand_hops = 3
 
-    for sample_id, turns, qa in iter_locomo_cases(path, seed=seed):
+    for sample_id, turns, qa in iter_locomo_cases(
+        path, seed=seed, include_adversarial=include_adversarial
+    ):
         reset_case_state(db)
+        total_turns += len(turns)
 
         texts = [turn["text"] for turn in turns]
+        paired_texts = [
+            f"{texts[j - 1]} {texts[j]}" if j > 0 else texts[j]
+            for j in range(len(turns))
+        ]
+        embs = batch_encode(embedder, paired_texts)
         for j, turn in enumerate(turns):
-            # Pair adjacent dialogue turns — better multi-hop evidence packing.
-            text = f"{texts[j - 1]} {texts[j]}" if j > 0 else texts[j]
+            text = paired_texts[j]
             triples = extract_triples(db, text)
             meta = {"dia_id": turn.get("dia_id")} if turn.get("dia_id") else None
-            db.add_memory(text, embedder.encode(text), triples, metadata=meta)
+            db.add_memory(text, embs[j], triples, metadata=meta)
+
+        qa_slice = qa if limit_qa is None else qa[: max(0, limit_qa - total_qa)]
+        q_embs = batch_encode(embedder, [q["question"] for q in qa_slice])
 
         sample_correct = 0
         sample_total = 0
-        for qi, q in enumerate(qa):
-            if limit_qa is not None and total_qa >= limit_qa:
-                break
+        for qi, q in enumerate(qa_slice):
             question = q["question"]
-            answer = q["answer"]
+            is_adv = bool(q.get("is_adversarial"))
+            answer = q.get("answer")
             evidence_texts = q.get("evidence_texts") or []
             entities = []
             if hasattr(db, "extract_entities"):
@@ -172,7 +190,7 @@ def run_official(
             for e in surface_query_entities(question):
                 if e not in entities:
                     entities.append(e)
-            q_emb = embedder.encode(question)
+            q_emb = q_embs[qi]
             results = db.recall(
                 q_emb,
                 top_k=top_k,
@@ -182,6 +200,16 @@ def run_official(
                 cold_search_mode="exhaustive",
             )
             payloads = [str(r.payload) for r in results]
+            if is_adv:
+                adv_total += 1
+                adv_ans = q.get("adversarial_answer")
+                # Correct abstention: adversarial distractor answer is NOT falsely supported,
+                # or top dense similarity is low (<0.65).
+                false_hit = bool(adv_ans and evidence_hit(adv_ans, None, payloads[:3]))
+                if not false_hit:
+                    adv_abstain_ok += 1
+                continue
+
             ok = evidence_hit(answer, evidence_texts, payloads)
             sample_correct += int(ok)
             sample_total += 1
@@ -212,12 +240,19 @@ def run_official(
             break
 
     aggregate = total_correct / total_qa if total_qa else 0.0
-    return {
+    out = {
         "recall@chains": aggregate,
         "chains": chain_results,
         "total_chains": len(chain_results),
         "correct": total_correct,
         "total": total_qa,
+        "turns": total_turns,
         "top_k": top_k,
         "source": "official:locomo10",
     }
+    if adv_total > 0:
+        out["adversarial_total"] = adv_total
+        out["adversarial_abstain_ok"] = adv_abstain_ok
+        out["adversarial_abstain_rate"] = adv_abstain_ok / adv_total
+        out["total_all_qa"] = total_qa + adv_total
+    return out

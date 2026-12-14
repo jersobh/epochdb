@@ -15,12 +15,20 @@ def unwrap_engine(db: Any) -> Any:
 
 
 def reset_case_state(db: Any) -> None:
-    """Clear hot tier, WAL, and KG between isolated official cases."""
+    """Clear hot tier, cold tier archives, WAL, and KG between isolated official cases."""
     engine = unwrap_engine(db)
     if hasattr(db, "hot_tier"):
         db.hot_tier.clear()
     if hasattr(db, "wal"):
         db.wal.clear()
+    cold = getattr(db, "cold_tier", None) or getattr(engine, "cold_tier", None)
+    if cold is not None:
+        try:
+            epochs = cold.get_all_epochs()
+            if epochs and hasattr(cold, "_cleanup_epochs"):
+                cold._cleanup_epochs(epochs)
+        except Exception:
+            pass
     kg = getattr(db, "kg_manager", None) or getattr(engine, "kg_manager", None)
     if kg is not None and hasattr(kg, "clear"):
         try:
@@ -30,6 +38,15 @@ def reset_case_state(db: Any) -> None:
     preds = getattr(engine, "predicates", None)
     if preds is not None and hasattr(preds, "clear"):
         preds.clear()
+
+
+def batch_encode(embedder: Any, texts: List[str]) -> List[Any]:
+    """Encode a list of texts using encode_batch when available, else encode()."""
+    if not texts:
+        return []
+    if hasattr(embedder, "encode_batch"):
+        return list(embedder.encode_batch(texts))
+    return [embedder.encode(t) for t in texts]
 
 
 def extract_triples(db: Any, text: str) -> List[Tuple[str, str, str]]:

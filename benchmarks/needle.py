@@ -158,3 +158,138 @@ def run(db, embedder, noise_count: int | None = None) -> Dict[str, float]:
         "total_signal": len(SIGNAL_FACTS),
         "total_noise": len(haystack),
     }
+
+
+def run_official_grid(
+    db,
+    embedder,
+    *,
+    max_tokens: int = 120_000,
+    n_lengths: int = 15,
+    n_positions: int = 15,
+    tokens_per_chunk: int = 40,
+    top_k: int = 5,
+) -> Dict[str, float]:
+    """
+    Inspect Evals-style NIAH grid: 15 context lengths × 15 needle positions = 225 trials,
+    1 fixed needle up to ``max_tokens`` (default 120,000 tokens).
+    """
+    import time
+    from benchmarks.extract_helpers import batch_encode, reset_case_state, unwrap_engine
+
+    engine = unwrap_engine(db)
+    needle_text = "The secret passkey for the Project Helios Neo-Tokyo Data Vault is 42-ZEPHYR-99."
+    needle_triples = [("Project Helios", "passkey", "42-ZEPHYR-99"), ("Project Helios", "located_at", "Neo-Tokyo")]
+    query = "What is the secret passkey for the Project Helios Neo-Tokyo Data Vault?"
+    query_entities = ["Project Helios", "Neo-Tokyo", "passkey"]
+
+    max_chunks = max(n_lengths, max_tokens // tokens_per_chunk)
+    min_chunks = max(20, max_chunks // n_lengths)
+    lengths = [
+        int(round(min_chunks + i * (max_chunks - min_chunks) / max(n_lengths - 1, 1)))
+        for i in range(n_lengths)
+    ]
+
+    # Build deterministic ~40-token filler chunks (pre-encoded once)
+    filler_templates = [
+        "Quarterly engineering review #{n}: team {t} completed milestone {k} during sprint cycle {c}, documenting architecture decisions, deployment rollouts, latency telemetry, and routine maintenance checklists across staging clusters without incident.",
+        "Operations digest #{n}: regional cluster {t} processed batch job {k} in reporting window {c}, archiving compliance logs, disk utilization snapshots, backup verification summaries, and standard capacity planning projections.",
+        "Product planning memo #{n}: squad {t} reviewed roadmap item {k} for quarter {c}, summarizing customer feedback interviews, onboarding funnel metrics, documentation revisions, and upcoming design system adjustments.",
+    ]
+    teams = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
+    filler_texts = [
+        filler_templates[i % len(filler_templates)].format(
+            n=i, t=teams[i % len(teams)], k=i % 997, c=(i // 7) % 53
+        )
+        for i in range(max_chunks)
+    ]
+
+    logger.info(
+        "[NIAH Official] Pre-encoding %d filler chunks (~%d tokens max) for %d×%d=%d trials...",
+        max_chunks,
+        max_tokens,
+        n_lengths,
+        n_positions,
+        n_lengths * n_positions,
+    )
+    all_embs = batch_encode(embedder, filler_texts + [needle_text, query])
+    filler_embs = all_embs[:max_chunks]
+    needle_emb = all_embs[-2]
+    q_emb = all_embs[-1]
+
+    hits = 0
+    total = 0
+    latencies_ms: List[float] = []
+    grid_by_length: Dict[int, Dict[str, float]] = {}
+
+    for L in lengths:
+        approx_toks = L * tokens_per_chunk
+        len_hits = 0
+        for p_idx in range(n_positions):
+            reset_case_state(db)
+            pos = int(round(p_idx * L / max(n_positions - 1, 1)))
+            pos = max(0, min(L, pos))
+
+            # Fast batch ingest with periodic checkpointing for large contexts
+            batch: List[dict] = []
+            for i in range(L):
+                if i == pos:
+                    batch.append({"payload": needle_text, "embedding": needle_emb, "triples": needle_triples})
+                batch.append({"payload": filler_texts[i], "embedding": filler_embs[i], "triples": []})
+                if len(batch) >= 500:
+                    engine.add_memory_batch(batch)
+                    batch = []
+                    if i + 1 < L and (i + 1) % 1000 == 0:
+                        db.force_checkpoint()
+            if pos == L:
+                batch.append({"payload": needle_text, "embedding": needle_emb, "triples": needle_triples})
+            if batch:
+                engine.add_memory_batch(batch)
+
+            t0 = time.perf_counter()
+            results = db.recall(
+                q_emb,
+                top_k=top_k,
+                expand_hops=1,
+                query_entities=query_entities,
+                query_text=query,
+            )
+            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            ok = any("42-zephyr-99" in str(r.payload).lower() for r in results)
+            hits += int(ok)
+            len_hits += int(ok)
+            total += 1
+
+        grid_by_length[approx_toks] = {
+            "hits": len_hits,
+            "total": n_positions,
+            "recall": len_hits / n_positions,
+        }
+        logger.info(
+            "  NIAH %6d tok (%4d chunks): %d/%d (%.3f)",
+            approx_toks,
+            L,
+            len_hits,
+            n_positions,
+            len_hits / n_positions,
+        )
+
+    latencies_ms.sort()
+    mean_ms = sum(latencies_ms) / len(latencies_ms) if latencies_ms else 0.0
+    p95_ms = latencies_ms[min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.95))] if latencies_ms else 0.0
+    return {
+        "precision_at_3": hits / total if total else 0.0,
+        "recall_at_k": hits / total if total else 0.0,
+        "signal_hits": hits,
+        "total_signal": total,
+        "total_noise": max_chunks,
+        "max_tokens": max_tokens,
+        "n_lengths": n_lengths,
+        "n_positions": n_positions,
+        "trials": total,
+        "top_k": top_k,
+        "mean_ms": mean_ms,
+        "p95_ms": p95_ms,
+        "grid_by_length": grid_by_length,
+        "source": f"official:niah_{n_lengths}x{n_positions}_{max_tokens//1000}k",
+    }

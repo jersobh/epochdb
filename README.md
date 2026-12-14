@@ -88,27 +88,24 @@ graph TD
 
 Scores below are **measured on the official datasets** (not the tiny synthetic smoke suites). Metric = whether the gold answer or evidence turn appears in the returned memories — retrieval recall / precision, not LLM-judged QA accuracy.
 
-**Full suite** — 2026-11-13 · `jersobh/epochdb-embed` (384D) · extraction=`local` · seed=`42` · `--official --limit 50`:
+**v1.15.1 official suite (hub-aware multi-hop + cold-tier caching + precision rerank)** — 2026-12-14 · `jersobh/epochdb-embed` (384D) · extraction=`local` · seed=`42`:
 
-| Benchmark | What it tests | Metric | Score |
-|---|---|---|---:|
-| **LoCoMo-10** | Multi-hop conversational QA | recall@20 | **0.863** |
-| **ConvoMem** (Salesforce slice) | Preference / correction recall | recall@10 | **0.680** |
-| **LongMemEval_S** | Longitudinal session haystacks | recall@10 | **0.860** |
-| **NIAH** | Needle in a haystack | precision@3 | **1.000** |
+| Benchmark | Workload | Metric | Score | Search Latency (mean / p95) |
+|---|---|---|---:|---:|
+| **LoCoMo-10** *(full official)* | 10 convs · 5,882 turns · 1,986 QA (1,540 answerable + 446 adv) | recall@10 | **0.941** (1,449/1,540) | **72.2 ms / 101.7 ms** |
+| **ConvoMem** *(Salesforce slice)* | 500 QA cases · dual-turn ingest · query decompose | recall@5 | **0.898** (449/500) | **19.4 ms / 32.9 ms** |
+| **LongMemEval_S** *(official)* | 304 questions · ~48 sessions / ~115K tok each | recall@10 | **0.993** (302/304) | — |
+| **NIAH** *(full Inspect Evals grid)* | 15 context lengths × 15 positions = 225 trials (8K–120K tok) | recall@5 | **1.000** (225/225) | **70.7 ms** *(19.8 ms p50)* |
 
-**Precision-first stack (v1.14)** — same embedder/seed; engine returns a *small* `top_k` after a wide internal candidate pool + precision rerank (token-cheap for LLM context):
+Earlier baselines (same embedder/seed):
+- **v1.14 precision-first**: LoCoMo recall@50 **0.955** (1472/1542), ConvoMem recall@5/@10/@20 **0.80 / 0.86 / 1.00** (`n=50`), LongMemEval_S recall@10 **0.860** (`n=50`).
+- **Pre-v1.14 full suite**: LoCoMo recall@20 **0.863**, ConvoMem recall@10 **0.680**, LongMemEval_S recall@10 **0.860**, NIAH precision@3 **1.000**.
 
-| Benchmark | Metric | Score | Notes |
-|---|---|---:|---|
-| **LoCoMo-10** | recall@50 | **0.955** | 1472/1542 QA · seed 42 |
-| **ConvoMem** | recall@5 / @10 / @20 | **0.80 / 0.86 / 1.00** | n=50 · dual-turn ingest · query decompose |
+> Design goal: hit high recall at **returned k ≈ 5–10** with low search latency, not by dumping k=100 into the prompt. Full logs live in [`benchmark.md`](benchmark.md).
 
-> Design goal: hit high recall at **returned k ≈ 5–10**, not by dumping k=100 into the prompt. Full logs live in [`benchmark.md`](benchmark.md).
-
-*Run the suite locally:*
+*Run the official suite locally:*
 ```bash
-venv/bin/python -m benchmarks.run_all --official --limit 50 --extraction-model local --seed 42
+.test_venv/bin/python -m benchmarks.run_all --full-official --extraction-model local --seed 42
 ```
 
 ### 2. Operational Latency
