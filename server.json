@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.jersobh/epochdb",
   "title": "EpochDB — Agentic Memory Engine",
-  "description": "State-aware agentic memory engine with tiered HNSW search, multi-hop knowledge graph traversal, fact supersession, and procedural skill memory.",
+  "description": "State-aware agentic memory engine with tiered HNSW, multi-hop KG, supersession, and skill memory.",
   "version": "1.15.4",
   "repository": {
     "url": "https://github.com/jersobh/epochdb",
