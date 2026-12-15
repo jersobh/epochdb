@@ -1,0 +1,111 @@
+.epochdb-search-modal .epochdb-search-controls {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.epochdb-search-modal .epochdb-search-input {
+  flex: 1;
+}
+
+.epochdb-search-modal .epochdb-search-results {
+  max-height: 60vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.epochdb-result-card,
+.epochdb-sidebar-item {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.epochdb-result-header,
+.epochdb-sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.epochdb-result-title {
+  font-weight: 600;
+  color: var(--text-normal);
+}
+
+.epochdb-result-title.is-clickable {
+  cursor: pointer;
+  color: var(--text-accent);
+}
+
+.epochdb-result-title.is-clickable:hover {
+  text-decoration: underline;
+}
+
+.epochdb-result-preview {
+  margin: 4px 0 0;
+  font-size: 0.88em;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+}
+
+.epochdb-badge {
+  font-size: 0.75em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+}
+
+.epochdb-triples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.epochdb-triple-pill {
+  font-size: 0.75em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+}
+
+.epochdb-sidebar {
+  padding: 12px;
+}
+
+.epochdb-active-note {
+  font-size: 0.85em;
+  color: var(--text-muted);
+  margin-bottom: 12px;
+}
+
+.epochdb-section {
+  margin-bottom: 16px;
+}
+
+.epochdb-section h5 {
+  margin: 0 0 8px;
+  font-size: 0.85em;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.epochdb-empty-state {
+  color: var(--text-faint);
+  font-size: 0.88em;
+}
+
+.epochdb-error {
+  color: var(--text-error);
+  font-size: 0.88em;
+}

@@ -1,0 +1,29 @@
+{
+  "name": "obsidian-epochdb",
+  "version": "0.1.0",
+  "description": "Obsidian Community Plugin for EpochDB — state-aware semantic search, multi-hop KG recall, and automatic vault sync.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "typecheck": "tsc -noEmit -skipLibCheck"
+  },
+  "keywords": [
+    "obsidian",
+    "obsidian-plugin",
+    "epochdb",
+    "knowledge-graph",
+    "semantic-search",
+    "memory"
+  ],
+  "author": "jersobh",
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "builtin-modules": "^5.0.0",
+    "esbuild": "^0.25.0",
+    "obsidian": "latest",
+    "tslib": "^2.8.1",
+    "typescript": "^5.7.2"
+  }
+}

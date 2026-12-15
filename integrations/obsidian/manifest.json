@@ -1,0 +1,10 @@
+{
+  "id": "epochdb",
+  "name": "EpochDB",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "State-aware semantic search, multi-hop knowledge graph recall, and entity timelines powered by a local or remote EpochDB server.",
+  "author": "jersobh",
+  "authorUrl": "https://github.com/jersobh",
+  "isDesktopOnly": false
+}

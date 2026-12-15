@@ -2,7 +2,10 @@ import os
 import sys
 import asyncio
 from typing import Optional, Dict, Any, List
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:
+    from mcp.server.fastmcp import FastMCP
 from epochdb.api.db import EpochDB
 
 # Initialize FastMCP server

@@ -1,5 +1,7 @@
+import argparse
 import json
 import logging
+import os
 import http.server
 import socketserver
 from urllib.parse import urlparse
@@ -14,6 +16,17 @@ class EpochDBRequestHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # Suppress standard logging to prevent cluttering stdout during concurrent requests
         pass
+
+    def do_GET(self):
+        parsed_path = urlparse(self.path)
+        if parsed_path.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "ok"}).encode("utf-8"))
+            return
+        self.send_response(404)
+        self.end_headers()
 
     def do_POST(self):
         parsed_path = urlparse(self.path)
@@ -101,6 +114,15 @@ class EpochDBRequestHandler(http.server.BaseHTTPRequestHandler):
             end = req_data.get("end")
             memories = self.db.get_timeline(entity_id=entity_id, start=start, end=end)
             return {"memories": [self._serialize_memory(m) for m in memories]}
+
+        elif path == "/entity_graph":
+            entity_id = req_data.get("entity_id")
+            depth = req_data.get("depth", 2)
+            graph = self.db.entity_graph(entity_id, depth=depth)
+            return {
+                "nodes": getattr(graph, "nodes", []),
+                "edges": getattr(graph, "edges", []),
+            }
             
         elif path == "/stats":
             return self.db.stats()
@@ -133,3 +155,44 @@ def start_server(db: EpochDB, host: str = "127.0.0.1", port: int = 8080) -> Thre
     server = ThreadingEpochDBServer((host, port), CustomHandler)
     logger.info(f"Initialized EpochDB HTTP server on {host}:{port}")
     return server
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run local EpochDB HTTP server")
+    parser.add_argument("--host", default=os.getenv("EPOCHDB_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("EPOCHDB_PORT", "8080")))
+    parser.add_argument("--storage-dir", default=os.getenv("EPOCHDB_STORAGE_DIR", "./.epochdb_data"))
+    parser.add_argument("--embedding-model", default=os.getenv("EMBEDDING_MODEL", "jersobh/epochdb-embed"))
+    parser.add_argument("--dim", type=int, default=int(os.getenv("EMBEDDING_DIM", "384")))
+    parser.add_argument(
+        "--extraction-model",
+        default=os.getenv("EPOCHDB_EXTRACTION_MODEL", "jersobh/epochdb-extractor"),
+    )
+    parser.add_argument("--tenant", default=os.getenv("EPOCHDB_TENANT"))
+    parser.add_argument("--namespace", default=os.getenv("EPOCHDB_NAMESPACE"))
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    extraction_model = args.extraction_model or None
+    db = EpochDB(
+        storage_dir=args.storage_dir,
+        embedding_model=args.embedding_model or None,
+        dim=args.dim,
+        extraction_model=extraction_model,
+        auto_extract=bool(extraction_model),
+        tenant=args.tenant,
+        namespace=args.namespace,
+    )
+    server = start_server(db, host=args.host, port=args.port)
+    print(f"EpochDB HTTP server listening on http://{args.host}:{args.port} (storage: {args.storage_dir})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        db.close()
+
+
+if __name__ == "__main__":
+    main()
