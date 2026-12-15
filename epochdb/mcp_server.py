@@ -15,14 +15,27 @@ def get_db() -> EpochDB:
     global _db
     if _db is None:
         storage_dir = os.getenv("EPOCHDB_STORAGE_DIR", "./.epochdb_data")
-        model = os.getenv("EPOCHDB_MODEL", "all-MiniLM-L6-v2")
+        if "EMBEDDING_MODEL" in os.environ:
+            model = os.environ["EMBEDDING_MODEL"] or None
+        elif "EPOCHDB_MODEL" in os.environ:
+            model = os.environ["EPOCHDB_MODEL"] or None
+        else:
+            model = "jersobh/epochdb-embed"
+        dim = int(os.getenv("EMBEDDING_DIM", "384"))
+        if "EPOCHDB_EXTRACTION_MODEL" in os.environ:
+            extraction_model = os.environ["EPOCHDB_EXTRACTION_MODEL"] or None
+        else:
+            extraction_model = "jersobh/epochdb-extractor"
         tenant = os.getenv("EPOCHDB_TENANT")
         namespace = os.getenv("EPOCHDB_NAMESPACE")
         _db = EpochDB(
             storage_dir=storage_dir,
             embedding_model=model,
+            dim=dim,
+            extraction_model=extraction_model,
+            auto_extract=bool(extraction_model),
             tenant=tenant,
-            namespace=namespace
+            namespace=namespace,
         )
     return _db
 

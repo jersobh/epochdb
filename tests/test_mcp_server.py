@@ -12,6 +12,7 @@ def clean_storage():
         shutil.rmtree(storage_dir)
     os.environ["EPOCHDB_STORAGE_DIR"] = storage_dir
     os.environ["EPOCHDB_MODEL"] = ""
+    os.environ["EPOCHDB_EXTRACTION_MODEL"] = "local"
     yield
     if os.path.exists(storage_dir):
         shutil.rmtree(storage_dir)

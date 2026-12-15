@@ -8,7 +8,9 @@
       ],
       "env": {
         "EPOCHDB_STORAGE_DIR": "/absolute/path/to/your/memory_data",
-        "EPOCHDB_MODEL": "all-MiniLM-L6-v2",
+        "EMBEDDING_MODEL": "jersobh/epochdb-embed",
+        "EMBEDDING_DIM": "384",
+        "EPOCHDB_EXTRACTION_MODEL": "jersobh/epochdb-extractor",
         "EPOCHDB_TENANT": "optional-tenant-id",
         "EPOCHDB_NAMESPACE": "optional-namespace-id"
       }

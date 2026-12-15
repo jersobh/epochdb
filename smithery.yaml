@@ -1,0 +1,58 @@
+# Smithery configuration for EpochDB MCP Server
+# https://smithery.ai/docs/config
+
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      storageDir:
+        type: string
+        default: "./.epochdb_data"
+        description: "Directory where EpochDB stores memory tiers, WAL, and knowledge graph."
+      embeddingModel:
+        type: string
+        default: "jersobh/epochdb-embed"
+        description: "Embedding model name or provider prefix (defaults to jersobh/epochdb-embed; also supports openai:, google:, ollama:)."
+      embeddingDim:
+        type: integer
+        default: 384
+        description: "Embedding vector dimension matching embeddingModel (defaults to 384)."
+      extractionModel:
+        type: string
+        default: "jersobh/epochdb-extractor"
+        description: "Triple extraction model (defaults to jersobh/epochdb-extractor; also supports local, google:, openai:, hf:)."
+      tenant:
+        type: string
+        description: "Optional tenant ID for physical storage isolation."
+      namespace:
+        type: string
+        description: "Optional logical namespace for scoping memories."
+      openaiApiKey:
+        type: string
+        description: "Optional OpenAI API key (only needed for openai: models)."
+      geminiApiKey:
+        type: string
+        description: "Optional Gemini API key (only needed for google: models)."
+  commandFunction: |-
+    (config) => {
+      const env = {};
+      if (config.storageDir) env.EPOCHDB_STORAGE_DIR = config.storageDir;
+      if (config.embeddingModel) env.EMBEDDING_MODEL = config.embeddingModel;
+      if (config.embeddingDim) env.EMBEDDING_DIM = String(config.embeddingDim);
+      if (config.extractionModel) env.EPOCHDB_EXTRACTION_MODEL = config.extractionModel;
+      if (config.tenant) env.EPOCHDB_TENANT = config.tenant;
+      if (config.namespace) env.EPOCHDB_NAMESPACE = config.namespace;
+      if (config.openaiApiKey) env.OPENAI_API_KEY = config.openaiApiKey;
+      if (config.geminiApiKey) env.GEMINI_API_KEY = config.geminiApiKey;
+      return {
+        command: "uvx",
+        args: ["--from", "epochdb[mcp,embeddings,extraction]", "epochdb-mcp"],
+        env,
+      };
+    }
+  exampleConfig:
+    storageDir: "./.epochdb_data"
+    embeddingModel: "jersobh/epochdb-embed"
+    embeddingDim: 384
+    extractionModel: "jersobh/epochdb-extractor"

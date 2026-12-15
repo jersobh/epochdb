@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "epochdb": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "epochdb[mcp,embeddings,extraction]",
+        "epochdb-mcp"
+      ],
+      "env": {
+        "EPOCHDB_STORAGE_DIR": "/absolute/path/to/your/epochdb_data",
+        "EMBEDDING_MODEL": "jersobh/epochdb-embed",
+        "EMBEDDING_DIM": "384",
+        "EPOCHDB_EXTRACTION_MODEL": "jersobh/epochdb-extractor"
+      }
+    }
+  }
+}
