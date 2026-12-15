@@ -3,7 +3,7 @@
   "name": "io.github.jersobh/epochdb",
   "title": "EpochDB — Agentic Memory Engine",
   "description": "State-aware agentic memory engine with tiered HNSW, multi-hop KG, supersession, and skill memory.",
-  "version": "1.15.5",
+  "version": "1.15.6",
   "repository": {
     "url": "https://github.com/jersobh/epochdb",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "epochdb",
-      "version": "1.15.5",
+      "version": "1.15.6",
       "runtimeHint": "uvx",
       "runtimeArguments": [
         {

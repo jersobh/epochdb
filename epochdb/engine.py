@@ -1,4 +1,6 @@
 import os
+import shutil
+import tempfile
 import time
 import uuid
 import json
@@ -946,15 +948,33 @@ class EpochDB:
                     cache_dir = os.path.join(self._model_cache_path, safe_model_name)
                 else:
                     cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "epochdb_models", safe_model_name)
-                if os.path.exists(cache_dir):
-                    raw_embedder = SentenceTransformer(cache_dir)
-                else:
-                    raw_embedder = SentenceTransformer(normalized_model_name)
+                raw_embedder = None
+                if os.path.isdir(cache_dir):
                     try:
-                        os.makedirs(os.path.dirname(cache_dir), exist_ok=True)
-                        raw_embedder.save(cache_dir)
+                        raw_embedder = SentenceTransformer(cache_dir)
+                    except Exception as e:
+                        logger.warning(
+                            f"Local model cache at {cache_dir} appears corrupt ({e}); "
+                            f"removing and re-downloading '{normalized_model_name}'."
+                        )
+                        shutil.rmtree(cache_dir, ignore_errors=True)
+                if raw_embedder is None:
+                    raw_embedder = SentenceTransformer(normalized_model_name)
+                    tmp_dir = None
+                    try:
+                        cache_parent = os.path.dirname(cache_dir)
+                        os.makedirs(cache_parent, exist_ok=True)
+                        tmp_dir = tempfile.mkdtemp(dir=cache_parent, prefix=f".{safe_model_name}.tmp.")
+                        raw_embedder.save(tmp_dir)
+                        if os.path.exists(cache_dir):
+                            shutil.rmtree(cache_dir, ignore_errors=True)
+                        os.replace(tmp_dir, cache_dir)
+                        tmp_dir = None
                     except Exception as e:
                         logger.warning(f"Could not save local model cache to {cache_dir}: {e}")
+                    finally:
+                        if tmp_dir and os.path.exists(tmp_dir):
+                            shutil.rmtree(tmp_dir, ignore_errors=True)
                 self._embedder = EpochEmbedderAdapter(raw_embedder, dim=self.dim, model_name=normalized_model_name)
         return self._embedder
 
