@@ -1,0 +1,83 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jersobh/epochdb",
+  "title": "EpochDB — Agentic Memory Engine",
+  "description": "State-aware agentic memory engine with tiered HNSW search, multi-hop knowledge graph traversal, fact supersession, and procedural skill memory.",
+  "version": "1.15.2",
+  "repository": {
+    "url": "https://github.com/jersobh/epochdb",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "epochdb",
+      "version": "1.15.2",
+      "runtimeHint": "uvx",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--from",
+          "value": "epochdb[mcp,embeddings,extraction]"
+        },
+        {
+          "type": "positional",
+          "value": "epochdb-mcp"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "EPOCHDB_STORAGE_DIR",
+          "description": "Directory path where EpochDB stores hot/cold tiers, WAL, and knowledge graph files (defaults to ./.epochdb_data).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "EMBEDDING_MODEL",
+          "description": "Embedding model name or provider prefix (defaults to jersobh/epochdb-embed; also supports openai:, google:, ollama:).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "EMBEDDING_DIM",
+          "description": "Embedding vector dimension matching EMBEDDING_MODEL (defaults to 384).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "EPOCHDB_EXTRACTION_MODEL",
+          "description": "Triple extraction model (defaults to jersobh/epochdb-extractor; also supports local, google:, openai:, hf:).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "EPOCHDB_TENANT",
+          "description": "Optional tenant ID for physically isolated multi-tenant storage.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "EPOCHDB_NAMESPACE",
+          "description": "Optional logical namespace to scope memory reads and writes.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "OPENAI_API_KEY",
+          "description": "Optional OpenAI API key when using openai: embedding or extraction models.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "GEMINI_API_KEY",
+          "description": "Optional Google Gemini API key when using google: embedding or extraction models.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 
+<!-- mcp-name: io.github.jersobh/epochdb -->
 <p align="center">
   <img
     src="https://raw.githubusercontent.com/jersobh/epochdb/main/logo-epoch.png"

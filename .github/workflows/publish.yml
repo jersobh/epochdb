@@ -65,3 +65,68 @@ jobs:
         files: dist/*
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-to-mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: publish-to-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # Required for GitHub OIDC auth with MCP Registry
+      contents: read
+
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.1
+
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@v4
+
+    - name: Verify server.json version matches pyproject.toml
+      run: |
+        python3 - <<'EOF'
+        import json, tomllib
+        with open("pyproject.toml", "rb") as f:
+            pkg_version = tomllib.load(f)["project"]["version"]
+        with open("server.json", "r", encoding="utf-8") as f:
+            srv = json.load(f)
+        srv_version = srv.get("version")
+        pypi_versions = [p.get("version") for p in srv.get("packages", []) if p.get("registryType") == "pypi"]
+        if srv_version != pkg_version or any(v != pkg_version for v in pypi_versions):
+            raise SystemExit(
+                f"Version mismatch: pyproject.toml={pkg_version}, server.json={srv_version}, packages={pypi_versions}"
+            )
+        print(f"Verified version {pkg_version} matches across pyproject.toml and server.json")
+        EOF
+
+    - name: Install Sigstore Cosign
+      uses: sigstore/cosign-installer@v3
+
+    - name: Download and verify mcp-publisher
+      run: |
+        set -euo pipefail
+        os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+        archive="mcp-publisher_${os}_${arch}.tar.gz"
+        base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+        curl --fail --location --silent --show-error --output "${archive}" "${base_url}/${archive}"
+        curl --fail --location --silent --show-error --output "${archive}.sigstore.json" "${base_url}/${archive}.sigstore.json"
+        curl --fail --location --silent --show-error --output "checksums.txt" "${base_url}/checksums.txt"
+
+        sha256sum --check --ignore-missing checksums.txt
+        cosign verify-blob \
+          --bundle "${archive}.sigstore.json" \
+          --certificate-identity-regexp "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@.*" \
+          --certificate-issuer "https://token.actions.githubusercontent.com" \
+          "${archive}"
+
+        tar xzf "${archive}"
+
+    - name: Validate server.json
+      run: ./mcp-publisher validate server.json
+
+    - name: Authenticate via GitHub OIDC
+      run: ./mcp-publisher login github-oidc
+
+    - name: Publish to Official MCP Registry
+      run: ./mcp-publisher publish server.json
