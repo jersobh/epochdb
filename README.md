@@ -12,6 +12,7 @@
 
 [![Downloads](https://pepy.tech/badge/epochdb)](https://pepy.tech/project/epochdb)
 [![PyPI](https://img.shields.io/pypi/v/epochdb.svg)](https://pypi.org/project/epochdb/)
+[![EpochDB — Agentic Memory Engine MCP on mcprush](https://mcprush.com/badge/epochdb-agentic-memory-engine-mcp/score.svg)](https://mcprush.com/to/epochdb-agentic-memory-engine-mcp?ref=badge)
 [![Publish](https://img.shields.io/github/actions/workflow/status/jersobh/epochdb/publish.yml)](https://github.com/jersobh/epochdb/actions/workflows/publish.yml)
 [![GitHub release (latest by date)](https://img.shields.io/github/v/release/jersobh/epochdb)](https://github.com/jersobh/epochdb/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
